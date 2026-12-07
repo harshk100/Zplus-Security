@@ -4,7 +4,7 @@
 Usage:
     python verify_audit.py audit.jsonl
 
-Exits 0 and prints VALID if the entire hash chain (and optional .head anchor) is intact.
+Exits 0 and prints VALID plus risk, attack-chain, and latency summaries if the hash chain is intact.
 Exits 1 and prints the first tampered line number and reason if any tampering is detected.
 """
 
@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,57 @@ def compute_entry_hash(entry: dict[str, Any]) -> str:
     return hashlib.sha256(canonical_payload(entry).encode("utf-8")).hexdigest()
 
 
+def _percentile(ordered: list[float], pct: float) -> float:
+    idx = min(len(ordered) - 1, round(pct / 100.0 * (len(ordered) - 1)))
+    return ordered[idx]
+
+
+def _format_summary(records: list[dict[str, Any]]) -> str:
+    decisions = Counter(str(r["decision"]) for r in records)
+    risk_scores = [int(r["risk_score"]) for r in records if isinstance(r.get("risk_score"), (int, float))]
+    risk_levels = Counter(str(r["risk_level"]) for r in records if r.get("risk_level"))
+    latencies = sorted(float(r["latency_ms"]) for r in records if isinstance(r.get("latency_ms"), (int, float)))
+
+    chains: Counter[str] = Counter()
+    for r in records:
+        sigs = r.get("triggered_signals")
+        if isinstance(sigs, list):
+            for sig in sigs:
+                s = str(sig)
+                if s.startswith("chain:"):
+                    chains[s.split("(", 1)[0]] += 1
+
+    lines = [
+        f"VALID ({len(records)} records verified)",
+        (
+            "  decisions:  "
+            f"ALLOW={decisions['ALLOW']} MONITOR={decisions['MONITOR']} "
+            f"STEP_UP={decisions['STEP_UP']} BLOCK={decisions['BLOCK']}"
+        ),
+    ]
+    if risk_scores:
+        avg_risk = sum(risk_scores) / len(risk_scores)
+        lines.append(
+            "  risk_score: "
+            f"min={min(risk_scores)} avg={avg_risk:.1f} max={max(risk_scores)} "
+            f"(Low={risk_levels['Low']}, Medium={risk_levels['Medium']}, "
+            f"High={risk_levels['High']}, Critical={risk_levels['Critical']})"
+        )
+    if chains:
+        chain_str = ", ".join(f"{name}={count}" for name, count in sorted(chains.items()))
+    else:
+        chain_str = "none"
+    lines.append(f"  chains:     {chain_str}")
+    if latencies:
+        lines.append(
+            "  latency_ms: "
+            f"p50={_percentile(latencies, 50):.3f} "
+            f"p95={_percentile(latencies, 95):.3f} "
+            f"p99={_percentile(latencies, 99):.3f}"
+        )
+    return "\n".join(lines)
+
+
 def verify_log(log_path: Path) -> tuple[bool, str]:
     if not log_path.exists():
         return False, f"audit log not found: {log_path}"
@@ -42,6 +94,7 @@ def verify_log(log_path: Path) -> tuple[bool, str]:
     expected_prev_hash = GENESIS_HASH
     last_seq = -1
     last_hash = GENESIS_HASH
+    records: list[dict[str, Any]] = []
 
     for line_no, raw in enumerate(lines, start=1):
         expected_seq = line_no - 1
@@ -84,6 +137,7 @@ def verify_log(log_path: Path) -> tuple[bool, str]:
         expected_prev_hash = recomputed
         last_seq = expected_seq
         last_hash = recomputed
+        records.append(entry)
 
     # Check anchored chain head sidecar if present (detects tail truncation)
     head_path = Path(f"{log_path}.head")
@@ -101,7 +155,7 @@ def verify_log(log_path: Path) -> tuple[bool, str]:
             )
             return False, msg
 
-    return True, f"VALID ({len(lines)} records verified)"
+    return True, _format_summary(records)
 
 
 def main(argv: list[str]) -> int:
