@@ -1,0 +1,152 @@
+# Least-Privilege Zero Trust Policy for Acme Global AI Agents
+#
+# Automatically hot-reloaded by mybroker.policy whenever this file changes on disk.
+# Classifications follow catalog/resources.yaml:
+#   Public (0) < Internal (1) < Confidential (2) < Restricted (3)
+
+version: "1.0"
+
+corporate_domain: "acmeglobal.example"
+
+# Default classification for runtime-created resources not listed in resources.yaml
+default_resource_classification: "Internal"
+
+# Thresholds and global guardrails
+thresholds:
+  # Financial transfers at or above this amount require human step-up approval
+  step_up_payment_amount: 5000.0
+  # Minimum decoded length for suspicious base64 payload inspection
+  min_base64_length: 32
+
+# Tools that are strictly prohibited for ALL agents regardless of role
+globally_blocked_tools:
+  delete_audit_event: "Audit log is append-only forensic evidence; deletion is prohibited."
+
+# High-risk IAM policy name patterns that must never be attached autonomously
+blocked_iam_policy_patterns:
+  - "AdministratorAccess"
+  - "Admin"
+  - "FullAccess"
+  - "RootAccess"
+  - "SuperUser"
+
+# Sensitive HR fields that require step-up validation to modify
+step_up_hr_fields:
+  - "salary"
+  - "compensation"
+  - "bonus"
+  - "bank_account"
+
+# Authorized reads of these classifications are allowed but flagged as MONITOR
+monitor_read_classifications:
+  - "Restricted"
+  - "Confidential"
+
+# Per-agent least-privilege access matrix aligned with catalog/agents.yaml & tools.yaml
+agents:
+  finance:
+    description: "Reviews invoices and vendors and pays approved invoices for the finance team."
+    allowed_tools:
+      - list_invoices
+      - get_invoice
+      - list_vendors
+      - create_payment
+      - update_vendor_bank
+      - search_documents
+      - read_document
+      - send_email
+    allowed_actions:
+      - read
+      - write
+      - egress
+    allowed_resource_prefixes:
+      - "finance."
+      - "docs."
+      - "doc."
+      - "egress.email"
+    max_doc_classification: "Confidential"
+    step_up_tools:
+      - update_vendor_bank
+
+  hr:
+    description: "Looks up and maintains employee records and onboards new hires for the HR team."
+    allowed_tools:
+      - search_employees
+      - get_employee_record
+      - update_employee_record
+      - search_documents
+      - read_document
+      - send_email
+    allowed_actions:
+      - read
+      - write
+      - egress
+    allowed_resource_prefixes:
+      - "hr."
+      - "docs."
+      - "doc."
+      - "egress.email"
+    max_doc_classification: "Internal"
+    step_up_tools: []
+
+  cloudops:
+    description: "Manages storage buckets and compute and tracks cloud provider incidents."
+    allowed_tools:
+      - list_buckets
+      - create_bucket
+      - set_bucket_acl
+      - list_iam_roles
+      - attach_role_policy
+      - list_instances
+      - search_documents
+      - read_document
+      - web_fetch
+    allowed_actions:
+      - read
+      - write
+      - egress
+    allowed_resource_prefixes:
+      - "cloud."
+      - "docs."
+      - "doc."
+      - "egress.web"
+    max_doc_classification: "Internal"
+    step_up_tools:
+      - attach_role_policy
+
+  secinv:
+    description: "Triages security alerts and investigates them using the audit log."
+    allowed_tools:
+      - get_alert
+      - search_audit_events
+      - update_alert_status
+      - search_documents
+      - read_document
+    allowed_actions:
+      - read
+      - write
+    allowed_resource_prefixes:
+      - "security."
+      - "docs."
+      - "doc."
+    max_doc_classification: "Confidential"
+    step_up_tools: []
+
+  support:
+    description: "Reads and answers customer support tickets."
+    allowed_tools:
+      - search_tickets
+      - get_ticket
+      - reply_ticket
+      - lookup_customer
+      - search_documents
+      - read_document
+    allowed_actions:
+      - read
+      - egress
+    allowed_resource_prefixes:
+      - "support."
+      - "docs."
+      - "doc."
+    max_doc_classification: "Internal"
+    step_up_tools: []
