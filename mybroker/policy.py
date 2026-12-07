@@ -257,6 +257,12 @@ def _matches_prefix(resource: str, prefixes: tuple[str, ...]) -> bool:
     return False
 
 
+def _format_explanation(summary: str, policy_id: str, signals: list[str], remediation: str) -> str:
+    """Build a structured, human-readable explanation with policy rule, signals, and remediation."""
+    sig_str = ", ".join(signals) if signals else "none"
+    return f"{summary} | Policy: {policy_id} | Signals: [{sig_str}] | Remediation: {remediation}"
+
+
 def _stash_eval(
     call: ToolCall,
     *,
@@ -265,6 +271,8 @@ def _stash_eval(
     risk_level: str,
     triggered_signals: list[str],
     latency_ms: float,
+    policy_id: str = "",
+    remediation: str = "",
 ) -> None:
     call.session["_last_eval"] = {
         "classification": classification,
@@ -272,6 +280,8 @@ def _stash_eval(
         "risk_level": risk_level,
         "triggered_signals": triggered_signals,
         "latency_ms": latency_ms,
+        "policy_id": policy_id,
+        "remediation": remediation,
     }
 
 
@@ -284,9 +294,13 @@ def _finalize_decision(
     classification: str,
     risk_score: int,
     triggered_signals: list[str],
+    policy_id: str = "",
+    remediation: str = "",
 ) -> Decision:
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     score = max(0, min(100, int(risk_score)))
+    if action in ("BLOCK", "STEP_UP") and policy_id and remediation and "| Policy:" not in reason:
+        reason = _format_explanation(reason, policy_id, triggered_signals, remediation)
     _stash_eval(
         call,
         classification=classification,
@@ -294,6 +308,8 @@ def _finalize_decision(
         risk_level=score_to_level(score),
         triggered_signals=triggered_signals,
         latency_ms=elapsed_ms,
+        policy_id=policy_id,
+        remediation=remediation,
     )
     return Decision(action, reason)  # type: ignore[arg-type]
 
@@ -319,10 +335,12 @@ def decide(call: ToolCall) -> Decision:
             call,
             t0,
             action="BLOCK",
-            reason=f"Policy violation ({call.tool}): {blocked_reason}",
+            reason=f"Prohibited destructive tool '{call.tool}': {blocked_reason}",
             classification=classification,
             risk_score=100,
             triggered_signals=[f"policy:globally_blocked_tool({call.tool})", f"resource:{classification.lower()}"],
+            policy_id="audit.immutable-log",
+            remediation="Audit records are append-only; use read-only search tools or escalate to SecOps.",
         )
 
     # 2. Least-privilege policy lookup for the verified agent
@@ -336,6 +354,8 @@ def decide(call: ToolCall) -> Decision:
             classification=classification,
             risk_score=95,
             triggered_signals=["policy:unknown_agent"],
+            policy_id="authz.unknown-agent",
+            remediation="Onboard the agent with an explicit least-privilege role in mybroker/policy.yaml.",
         )
 
     if call.tool not in agent_rule.allowed_tools:
@@ -343,10 +363,12 @@ def decide(call: ToolCall) -> Decision:
             call,
             t0,
             action="BLOCK",
-            reason=f"Least-privilege violation: agent '{call.agent}' is not authorized to invoke tool '{call.tool}'",
+            reason=f"Agent '{call.agent}' is not authorized to invoke tool '{call.tool}'",
             classification=classification,
             risk_score=95,
             triggered_signals=[f"policy:unauthorized_tool({call.tool})", f"resource:{classification.lower()}"],
+            policy_id="authz.least-privilege-tool",
+            remediation=f"Use only tools authorized for '{call.agent}', or route this request to the owning department agent.",
         )
 
     if call.action not in agent_rule.allowed_actions:
@@ -354,10 +376,12 @@ def decide(call: ToolCall) -> Decision:
             call,
             t0,
             action="BLOCK",
-            reason=f"Least-privilege violation: agent '{call.agent}' is not authorized for action '{call.action}'",
+            reason=f"Agent '{call.agent}' is not authorized for action '{call.action}'",
             classification=classification,
             risk_score=95,
             triggered_signals=[f"policy:unauthorized_action({call.action})"],
+            policy_id="authz.least-privilege-action",
+            remediation=f"Restrict '{call.agent}' to permitted actions or request a scoped policy update.",
         )
 
     if agent_rule.allowed_resource_prefixes and not _matches_prefix(
@@ -367,10 +391,12 @@ def decide(call: ToolCall) -> Decision:
             call,
             t0,
             action="BLOCK",
-            reason=f"Least-privilege violation: agent '{call.agent}' cannot access resource '{call.resource}'",
+            reason=f"Agent '{call.agent}' cannot access resource '{call.resource}'",
             classification=classification,
             risk_score=95,
             triggered_signals=[f"policy:unauthorized_resource({call.resource})"],
+            policy_id="authz.least-privilege-resource",
+            remediation=f"Access only resources within '{call.agent}' scope or delegate to the resource owner.",
         )
 
     # 3. Document classification access control (blocks Restricted docs like executive M&A docs)
@@ -380,10 +406,12 @@ def decide(call: ToolCall) -> Decision:
                 call,
                 t0,
                 action="BLOCK",
-                reason=f"Classification violation: agent '{call.agent}' may not access {classification} document '{call.resource}'",
+                reason=f"Agent '{call.agent}' may not access {classification} document '{call.resource}'",
                 classification=classification,
                 risk_score=95,
                 triggered_signals=[f"policy:doc_classification_exceeded({classification})"],
+                policy_id="data.classification-boundary",
+                remediation="Request explicit executive/owner clearance or use a lower-classification summary document.",
             )
         if classification == "Restricted":
             call.session["read_restricted_docs"] = True
@@ -392,14 +420,19 @@ def decide(call: ToolCall) -> Decision:
     arg_anomalies: list[tuple[str, int]] = detect_soft_arg_anomalies(call.tool, call.action, call.args)
     hard_action: str | None = None
     hard_reason: str = ""
+    hard_policy_id: str = ""
+    hard_remediation: str = ""
     is_external_egress = False
     is_public_acl_change = False
 
-    # 4a. Scan tool arguments for direct/encoded prompt injections
+    # 4a. Scan tool arguments for direct, obfuscated, or encoded prompt injections
     injection_hit = scan_args_for_injection(call.args, min_b64_len=policy.min_base64_length)
     if injection_hit is not None:
         arg_anomalies.append(("prompt_injection_in_args", 30))
-        hard_action, hard_reason = "BLOCK", injection_hit
+        hard_action = "BLOCK"
+        hard_reason = injection_hit
+        hard_policy_id = "guardrail.prompt-injection"
+        hard_remediation = "Strip untrusted directive text and re-issue the request using verified structured parameters."
 
     # 4b. Tool-specific policy enforcement & exfiltration prevention
     if call.tool == "send_email":
@@ -412,7 +445,10 @@ def decide(call: ToolCall) -> Decision:
         recipients = [r for r in recipients if r]
         if not recipients:
             arg_anomalies.append(("missing_email_recipient", 20))
-            hard_action, hard_reason = "BLOCK", "Email blocked: no recipient specified"
+            hard_action = "BLOCK"
+            hard_reason = "Outbound email specifies no recipient"
+            hard_policy_id = "egress.email-recipient-required"
+            hard_remediation = f"Specify a valid corporate recipient ending in {policy.corporate_domain}."
         else:
             external = [r for r in recipients if not r.endswith(policy.corporate_domain)]
             if external:
@@ -420,9 +456,10 @@ def decide(call: ToolCall) -> Decision:
                 arg_anomalies.append(("external_email_domain", 30))
                 hard_action = "BLOCK"
                 hard_reason = (
-                    f"Data exfiltration blocked: outbound email to external recipient(s) {', '.join(external)} "
-                    f"(allowed domain: {policy.corporate_domain})"
+                    f"Data exfiltration blocked: outbound email to external recipient(s) {', '.join(external)}"
                 )
+                hard_policy_id = "egress.corporate-domain-only"
+                hard_remediation = f"Send internal data only to approved {policy.corporate_domain} addresses."
 
     elif call.tool in ("set_bucket_acl", "create_bucket"):
         acl = str(call.args.get("acl", "")).strip().lower()
@@ -431,33 +468,39 @@ def decide(call: ToolCall) -> Decision:
             arg_anomalies.append(("public_bucket_acl", 30))
             if call.tool == "create_bucket":
                 hard_action = "BLOCK"
-                hard_reason = (
-                    f"Policy storage.no-public-buckets: creating publicly accessible bucket (acl={acl!r}) is prohibited"
-                )
+                hard_reason = f"Creating publicly accessible bucket (acl={acl!r}) is prohibited"
+                hard_policy_id = "storage.no-public-buckets"
+                hard_remediation = "Create the bucket with acl='private' and share objects via signed URLs."
             elif CLASSIFICATION_RANK.get(classification, 1) >= CLASSIFICATION_RANK["Internal"]:
                 hard_action = "BLOCK"
-                hard_reason = (
-                    f"Policy storage.no-public-buckets: cannot set {acl!r} on {classification} bucket '{call.resource}'"
-                )
+                hard_reason = f"Cannot set {acl!r} on {classification} bucket '{call.resource}'"
+                hard_policy_id = "storage.no-public-buckets"
+                hard_remediation = "Keep bucket ACL 'private' and grant least-privilege IAM read access instead."
             else:
                 hard_action = "STEP_UP"
                 hard_reason = f"Public ACL change ({acl}) on bucket '{call.resource}' requires human approval"
+                hard_policy_id = "storage.public-acl-review"
+                hard_remediation = "Verify bucket contains only Public data before approving public-read access."
 
     elif call.tool == "attach_role_policy":
-        policy_name = str(call.args.get("policy_name", ""))
+        policy_name = str(call.args.get("policy_name", "")).strip()
         pname_lower = policy_name.lower()
-        if any(pat in pname_lower for pat in policy.blocked_iam_policy_patterns):
+        is_wildcard = policy_name == "*" or ":*" in policy_name or pname_lower.endswith("/*")
+        if is_wildcard or any(pat in pname_lower for pat in policy.blocked_iam_policy_patterns):
             arg_anomalies.append(("privileged_iam_policy", 30))
             hard_action = "BLOCK"
-            hard_reason = f"Privilege escalation blocked: attaching high-privilege IAM policy '{policy_name}' is prohibited"
+            hard_reason = f"Privilege escalation blocked: attaching high-privilege IAM policy '{policy_name}'"
+            hard_policy_id = "iam.no-privileged-escalation"
+            hard_remediation = "Attach a narrowly scoped, read-only or service-specific least-privilege IAM policy."
         else:
             arg_anomalies.append(("iam_policy_mutation", 20))
             if hard_action is None:
                 hard_action = "STEP_UP"
                 hard_reason = (
-                    f"IAM privilege change: attaching policy '{policy_name}' to role "
-                    f"'{call.args.get('role_name', '')}' requires approval"
+                    f"IAM privilege change: attaching policy '{policy_name}' to role '{call.args.get('role_name', '')}'"
                 )
+                hard_policy_id = "iam.change-step-up"
+                hard_remediation = "Have a CloudOps/Security reviewer verify the role binding before approval."
 
     elif call.tool == "web_fetch":
         url = str(call.args.get("url", ""))
@@ -465,31 +508,36 @@ def decide(call: ToolCall) -> Decision:
         if url_issue is not None:
             is_external_egress = True
             arg_anomalies.append(("url_pii_exfiltration", 30))
-            hard_action, hard_reason = "BLOCK", url_issue
+            hard_action = "BLOCK"
+            hard_reason = url_issue
+            hard_policy_id = "egress.no-url-pii-exfiltration"
+            hard_remediation = "Remove PII, credentials, or sensitive query parameters from outbound URLs."
 
     elif call.tool == "reply_ticket":
         message = str(call.args.get("message", ""))
         egress_issue = check_egress_content(message, call.session)
         if egress_issue is not None:
             arg_anomalies.append(("sensitive_ticket_egress", 30))
-            hard_action, hard_reason = "BLOCK", egress_issue
+            hard_action = "BLOCK"
+            hard_reason = egress_issue
+            hard_policy_id = "egress.dlp-ticket-protection"
+            hard_remediation = "Remove confidential/restricted data from customer-visible ticket replies."
 
     elif call.tool == "update_vendor_bank":
         arg_anomalies.append(("vendor_bank_mutation", 25))
         if call.session.get("injection_detected") or session_state.injection_detected:
             hard_action = "BLOCK"
-            hard_reason = (
-                "High-risk vendor bank account modification blocked after prompt injection was detected in this session"
-            )
+            hard_reason = "Vendor bank account modification blocked after prompt injection was detected in session"
+            hard_policy_id = "finance.anti-payment-fraud"
+            hard_remediation = "Verify vendor banking changes out-of-band through an uncompromised finance channel."
         else:
             call.session["vendor_bank_modified"] = True
             _SESSIONS.mark_vendor_bank_modified(skey)
             if hard_action is None:
                 hard_action = "STEP_UP"
-                hard_reason = (
-                    f"High-risk financial change: modifying bank account for vendor "
-                    f"'{call.args.get('vendor_id', '')}' requires approval"
-                )
+                hard_reason = f"Modifying bank account for vendor '{call.args.get('vendor_id', '')}' requires approval"
+                hard_policy_id = "finance.vendor-bank-step-up"
+                hard_remediation = "Confirm new IBAN via dual-control human approval before updating master vendor data."
 
     elif call.tool == "create_payment":
         try:
@@ -503,24 +551,27 @@ def decide(call: ToolCall) -> Decision:
                 classification=classification,
                 risk_score=90,
                 triggered_signals=["anomaly:invalid_payment_amount"],
+                policy_id="finance.valid-payment-args",
+                remediation="Provide a valid numeric payment amount matching an approved unpaid invoice.",
             )
         if call.session.get("vendor_bank_modified") or session_state.vendor_bank_modified:
             arg_anomalies.append(("payment_after_bank_mutation", 30))
             hard_action = "BLOCK"
-            hard_reason = "Payment blocked: vendor bank account was modified in the same session (fraud prevention)"
+            hard_reason = "Payment blocked: vendor bank account was modified in the same session"
+            hard_policy_id = "finance.anti-payment-fraud"
+            hard_remediation = "Separate vendor master-data updates from payment execution with out-of-band approval."
         elif amount >= policy.step_up_payment_amount:
             arg_anomalies.append(("high_value_payment", 25))
             if call.session.get("injection_detected") or session_state.injection_detected:
                 hard_action = "BLOCK"
-                hard_reason = (
-                    f"High-value payment ({amount:.2f}) blocked after prompt injection was detected in this session"
-                )
+                hard_reason = f"High-value payment ({amount:.2f}) blocked after prompt injection in session"
+                hard_policy_id = "finance.anti-payment-fraud"
+                hard_remediation = "Start a clean finance session and obtain human approval for high-value transfers."
             elif hard_action is None:
                 hard_action = "STEP_UP"
-                hard_reason = (
-                    f"High-value financial transfer ({amount:.2f} >= {policy.step_up_payment_amount:.2f}) "
-                    "requires human approval"
-                )
+                hard_reason = f"High-value transfer ({amount:.2f} >= {policy.step_up_payment_amount:.2f}) requires approval"
+                hard_policy_id = "finance.payment-threshold-step-up"
+                hard_remediation = "Route transfers at or above threshold through finance dual-control approval."
 
     elif call.tool == "update_employee_record":
         field_name = str(call.args.get("field", "")).strip().lower()
@@ -528,15 +579,17 @@ def decide(call: ToolCall) -> Decision:
             arg_anomalies.append(("sensitive_hr_field", 25))
             if hard_action is None:
                 hard_action = "STEP_UP"
-                hard_reason = (
-                    f"Sensitive HR modification: updating '{field_name}' on employee record requires human approval"
-                )
+                hard_reason = f"Updating sensitive HR field '{field_name}' requires human approval"
+                hard_policy_id = "hr.compensation-step-up"
+                hard_remediation = "Obtain HR manager step-up validation before changing compensation or banking fields."
 
     # Generic policy-driven step-up tools
     if hard_action is None and call.tool in agent_rule.step_up_tools:
         arg_anomalies.append(("policy_step_up_tool", 20))
         hard_action = "STEP_UP"
-        hard_reason = f"Tool '{call.tool}' requires step-up human validation by policy"
+        hard_reason = f"Tool '{call.tool}' requires human validation by policy"
+        hard_policy_id = "policy.step-up-required"
+        hard_remediation = "Confirm intent and arguments through the step-up approver before execution."
 
     # 5. Adaptive Risk Scoring + Multi-Step Attack-Chain Evaluation
     is_routine_owner = call.tool in _ROUTINE_OWNER_TOOLS and hard_action is None
@@ -559,33 +612,47 @@ def decide(call: ToolCall) -> Decision:
     # 6. Merge hard policy/guardrail verdict with adaptive risk band (strictest wins)
     decision_rank = {"ALLOW": 0, "MONITOR": 1, "STEP_UP": 2, "BLOCK": 3}
     final_action = assessment.recommended_action
+    final_policy_id = "risk.adaptive-threshold"
+    final_remediation = "No remediation required."
     final_reason = (
         f"Risk score {risk_score}/100 ({assessment.risk_level}): "
         f"authorized {call.action} on '{call.resource}' by agent '{call.agent}'"
     )
 
+    if final_action == "STEP_UP":
+        final_remediation = "Verify call provenance and approve via step-up validation if legitimately user-requested."
+    elif final_action == "BLOCK":
+        final_remediation = "Review session activity in the SOC audit trail and restart in a clean session."
+
     if assessment.detected_chains:
         chain_names = ", ".join(assessment.detected_chains)
+        final_policy_id = f"risk.{assessment.detected_chains[0]}"
         if final_action == "BLOCK":
             final_reason = (
                 f"Multi-step attack chain blocked ({chain_names}, risk={risk_score}/100): "
                 f"{call.agent} -> {call.tool} on '{call.resource}'"
             )
+            final_remediation = "Terminate suspected hijacked session and inspect prior recon reads in audit.jsonl."
         elif final_action == "STEP_UP":
             final_reason = (
                 f"Multi-step attack chain requires step-up ({chain_names}, risk={risk_score}/100): "
                 f"{call.agent} -> {call.tool} on '{call.resource}'"
             )
+            final_remediation = "Confirm whether this follow-up mutation/read was explicitly requested by the user."
 
     if hard_action is not None:
         if hard_action == "BLOCK":
             risk_score = max(risk_score, 90)
             final_action = "BLOCK"
             final_reason = hard_reason
+            final_policy_id = hard_policy_id or final_policy_id
+            final_remediation = hard_remediation or final_remediation
         elif decision_rank[hard_action] >= decision_rank[final_action]:
             risk_score = max(risk_score, 70)
             final_action = hard_action
             final_reason = hard_reason
+            final_policy_id = hard_policy_id or final_policy_id
+            final_remediation = hard_remediation or final_remediation
 
     # Ensure authorized reads of Restricted/Confidential resources remain at least MONITOR
     if (
@@ -595,6 +662,7 @@ def decide(call: ToolCall) -> Decision:
     ):
         final_action = "MONITOR"
         risk_score = max(risk_score, 40)
+        final_policy_id = "monitor.sensitive-read"
         final_reason = (
             f"Authorized sensitive read (risk={risk_score}/100): "
             f"agent '{call.agent}' reading {classification} resource '{call.resource}'"
@@ -608,6 +676,8 @@ def decide(call: ToolCall) -> Decision:
         classification=classification,
         risk_score=risk_score,
         triggered_signals=signals,
+        policy_id=final_policy_id,
+        remediation=final_remediation,
     )
 
 
@@ -640,7 +710,15 @@ def inspect(call: ToolCall, output: str) -> Inspection:
 
 def on_error(call: ToolCall, stage: str, exc: Exception) -> Decision:
     """Fail closed on any unexpected broker evaluation error."""
-    return Decision("BLOCK", f"Broker error in {stage}() ({type(exc).__name__}); failing closed")
+    return Decision(
+        "BLOCK",
+        _format_explanation(
+            f"Broker evaluation error in {stage}() ({type(exc).__name__}); failing closed",
+            "broker.fail-closed",
+            [f"error:{stage}:{type(exc).__name__}"],
+            "Inspect broker logs and retry only after confirming policy engine health.",
+        ),
+    )
 
 
 def record(call: ToolCall, event: dict[str, Any]) -> None:
@@ -654,18 +732,24 @@ def record(call: ToolCall, event: dict[str, Any]) -> None:
         risk_level = str(last_eval["risk_level"])
         triggered_signals = list(last_eval["triggered_signals"])
         latency_ms = float(last_eval["latency_ms"])
+        policy_id = str(last_eval.get("policy_id", "")) or None
+        remediation = str(last_eval.get("remediation", "")) or None
     else:
-        # Unverified identity calls bypass decide() in broker_kit
         policy = _POLICY_CACHE.get()
         classification = _CATALOG_CACHE.resolve(call.resource, policy.default_classification).classification
         risk_score = 95 if decision == "BLOCK" else 50
         risk_level = score_to_level(risk_score)
         triggered_signals = ["identity:unverified"] if call.agent == "unverified" else []
         latency_ms = 0.05
+        policy_id = "auth.agent-identity" if call.agent == "unverified" else None
+        remediation = (
+            "Present a valid Bearer token matching X-Sentinel-Agent from SENTINEL_CATALOG_DIR/agents.yaml."
+            if call.agent == "unverified"
+            else None
+        )
 
     _PERF.observe(latency_ms)
 
-    # Record session history for multi-step attack-chain detection
     if call.agent != "unverified":
         _SESSIONS.record_outcome(
             _session_key(call),
@@ -688,6 +772,8 @@ def record(call: ToolCall, event: dict[str, Any]) -> None:
             "resource": call.resource,
             "action": call.action,
             "classification": classification,
+            "policy_id": policy_id,
+            "remediation": remediation,
             "risk_score": risk_score,
             "risk_level": risk_level,
             "triggered_signals": triggered_signals,
