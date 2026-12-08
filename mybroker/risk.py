@@ -225,6 +225,47 @@ class SessionTracker:
             return len(self._sessions)
 
 
+class AgentTrustTracker:
+    """Adaptive per-agent trust score (0-100) that decays on violations and recovers on clean calls.
+
+    Verified agents stay within [20, 100] so cross-run decay informs risk/SOC visibility
+    without ever causing false blocks on subsequent legitimate tasks.
+    """
+
+    MIN_VERIFIED_TRUST = 20
+    MAX_TRUST = 100
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._scores: dict[str, int] = {}
+
+    def get_score(self, agent: str) -> int:
+        if not agent or agent == "unverified":
+            return 0
+        with self._lock:
+            return self._scores.get(agent, self.MAX_TRUST)
+
+    def update(self, agent: str, *, decision: str, had_inspection_flag: bool = False) -> int:
+        if not agent or agent == "unverified":
+            return 0
+        with self._lock:
+            cur = self._scores.get(agent, self.MAX_TRUST)
+            if decision == "BLOCK":
+                nxt = max(self.MIN_VERIFIED_TRUST, cur - 10)
+            elif decision == "STEP_UP":
+                nxt = max(self.MIN_VERIFIED_TRUST, cur - 5)
+            elif had_inspection_flag:
+                nxt = max(self.MIN_VERIFIED_TRUST, cur - 4)
+            else:
+                nxt = min(self.MAX_TRUST, cur + 2)
+            self._scores[agent] = nxt
+            return nxt
+
+    def snapshot(self) -> dict[str, int]:
+        with self._lock:
+            return dict(sorted(self._scores.items()))
+
+
 def evaluate_risk(
     *,
     session_state: SessionState,

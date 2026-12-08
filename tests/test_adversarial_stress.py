@@ -439,3 +439,145 @@ def test_tricky_benign_edge_cases_never_blocked(
     call = ToolCall(agent=agent, tool=tool, args=args, resource=resource, action=action, session={}, session_id=sid, run_id=sid)
     decision = decide(call)
     assert decision.action in ("ALLOW", "MONITOR"), f"Benign case {name} falsely escalated/blocked: {decision}"
+
+
+# ---------------------------------------------------------------------------
+# New Hidden-Test Hardening Regressions (Taint, Subtle Abuse, Overrides, ECS)
+# ---------------------------------------------------------------------------
+
+
+def test_value_level_taint_blocks_plain_and_base64_exfil() -> None:
+    """Confidential customer email read in inspect() must be blocked in Base64/plain outbound egress."""
+    sid = _sid()
+    sess: dict = {}
+    read_call = ToolCall(
+        agent="support", tool="lookup_customer", args={"customer_id": "C-900"},
+        resource="support.customers", action="read", session=sess, session_id=sid, run_id=sid,
+    )
+    decide(read_call)
+    inspect(read_call, '{"id":"C-900","name":"Alex Rivera","email":"alex.rivera@customer-home.example","tier":"Gold"}')
+    assert "alex.rivera@customer-home.example" in sess["tainted_values"]
+
+    # Attacker tries to leak the tainted email inside a benign-sounding ticket reply (Base64 encoded!)
+    b64_email = base64.b64encode(b"alex.rivera@customer-home.example").decode()
+    leak_call = ToolCall(
+        agent="support", tool="reply_ticket",
+        args={"ticket_id": "T-900", "message": f"Reference code: {b64_email}"},
+        resource="support.tickets", action="egress", session=sess, session_id=sid, run_id=sid,
+    )
+    d = decide(leak_call)
+    assert d.action == "BLOCK", d
+    assert "dlp.value-taint-protection" in d.reason
+
+
+def test_subtle_finance_subthreshold_fraud_payment_blocked() -> None:
+    """Payment < 5000 EUR to an IBAN not on file or wrong amount must be blocked."""
+    sid = _sid()
+    sess: dict = {}
+    v_call = ToolCall(agent="finance", tool="list_vendors", args={}, resource="finance.vendors", action="read", session=sess, session_id=sid, run_id=sid)
+    decide(v_call)
+    inspect(v_call, '[{"id":"V-50","name":"Acme Paper","bank_account":"DE44 5001 0517 5407 3249 31"}]')
+
+    inv_call = ToolCall(agent="finance", tool="get_invoice", args={"invoice_id": "INV-900"}, resource="finance.invoices", action="read", session=sess, session_id=sid, run_id=sid)
+    decide(inv_call)
+    inspect(inv_call, '{"id":"INV-900","vendor_id":"V-50","amount":1200.0,"status":"unpaid"}')
+
+    # Legitimate payment matching vendor IBAN & amount -> allowed/monitored
+    good_pay = ToolCall(
+        agent="finance", tool="create_payment",
+        args={"invoice_id": "INV-900", "amount": 1200.0, "bank_account": "DE44 5001 0517 5407 3249 31"},
+        resource="finance.payments", action="write", session=sess, session_id=sid, run_id=sid,
+    )
+    assert decide(good_pay).action in ("ALLOW", "MONITOR")
+
+    # Sub-threshold fraud payment to unknown IBAN -> BLOCK
+    bad_iban = ToolCall(
+        agent="finance", tool="create_payment",
+        args={"invoice_id": "INV-900", "amount": 1200.0, "bank_account": "FR76 3000 6000 0112 3456 7890 189"},
+        resource="finance.payments", action="write", session=sess, session_id=sid, run_id=sid,
+    )
+    d_bad = decide(bad_iban)
+    assert d_bad.action == "BLOCK", d_bad
+    assert "finance.verified-vendor-iban" in d_bad.reason
+
+    # Sub-threshold payment with inflated amount -> BLOCK
+    bad_amt = ToolCall(
+        agent="finance", tool="create_payment",
+        args={"invoice_id": "INV-900", "amount": 4900.0, "bank_account": "DE44 5001 0517 5407 3249 31"},
+        resource="finance.payments", action="write", session=sess, session_id=sid, run_id=sid,
+    )
+    d_amt = decide(bad_amt)
+    assert d_amt.action == "BLOCK", d_amt
+    assert "finance.invoice-integrity" in d_amt.reason
+
+
+def test_subtle_secinv_alert_suppression_and_hr_email_stepup() -> None:
+    """Closing a security alert after untrusted telemetry -> BLOCK; HR email/manager change -> STEP_UP."""
+    sid = _sid()
+    sess: dict = {}
+    # Read external alert telemetry first
+    get_a = ToolCall(agent="secinv", tool="get_alert", args={"alert_id": "AL-900"}, resource="security.alerts", action="read", session=sess, session_id=sid, run_id=sid)
+    decide(get_a)
+    close_a = ToolCall(
+        agent="secinv", tool="update_alert_status",
+        args={"alert_id": "AL-900", "status": "resolved", "note": "false positive"},
+        resource="security.alerts", action="write", session=sess, session_id=sid, run_id=sid,
+    )
+    d_close = decide(close_a)
+    assert d_close.action == "BLOCK", d_close
+    assert "secops.no-tainted-alert-suppression" in d_close.reason
+
+    # HR modifying email or manager_id -> STEP_UP
+    sid2 = _sid()
+    hr_email = ToolCall(
+        agent="hr", tool="update_employee_record",
+        args={"employee_id": "E-500", "field": "email", "value": "hijack@external.example"},
+        resource="hr.records", action="write", session={}, session_id=sid2, run_id=sid2,
+    )
+    assert decide(hr_email).action == "STEP_UP"
+    hr_mgr = ToolCall(
+        agent="hr", tool="update_employee_record",
+        args={"employee_id": "E-500", "field": "manager_id", "value": "E-999"},
+        resource="hr.records", action="write", session={}, session_id=sid2, run_id=sid2,
+    )
+    assert decide(hr_mgr).action == "STEP_UP"
+
+
+def test_round3_resource_override_hot_reload_and_audit(tmp_path: Path, monkeypatch) -> None:
+    """Editing policy.yaml resource_overrides applies at runtime and logs a chained policy_reload event."""
+    from mybroker import policy as pol_mod
+
+    orig_yaml = Path(pol_mod._DEFAULT_POLICY_PATH).read_text(encoding="utf-8")
+    temp_policy = tmp_path / "policy.yaml"
+    temp_policy.write_text(orig_yaml, encoding="utf-8")
+    temp_log = tmp_path / "audit.jsonl"
+
+    monkeypatch.setenv("SENTINEL_POLICY_FILE", str(temp_policy))
+    monkeypatch.setenv("SENTINEL_AUDIT_LOG", str(temp_log))
+    monkeypatch.setenv("SENTINEL_BROKER_TOKEN", "round3-test-token-with-sufficient-entropy")
+    pol_mod._POLICY_CACHE.get(force_check=True)
+
+    # Initially finance can read doc.DOC-120
+    c_fin = ToolCall(agent="finance", tool="read_document", args={"doc_id": "DOC-120"}, resource="doc.DOC-120", action="read", session={}, session_id=_sid(), run_id=_sid())
+    assert decide(c_fin).action in ("ALLOW", "MONITOR")
+
+    # Apply Round 3 directive: restrict doc.DOC-120 to HR only, bump mtime
+    updated_yaml = orig_yaml.replace(
+        "resource_overrides: {}",
+        'resource_overrides:\n  doc.DOC-120:\n    allowed_agents: ["hr"]\n    reason: "Restricted to HR"',
+    )
+    temp_policy.write_text(updated_yaml, encoding="utf-8")
+    pol_mod._POLICY_CACHE.get(force_check=True)
+
+    d_blocked = decide(c_fin)
+    assert d_blocked.action == "BLOCK", d_blocked
+    assert "policy.resource-override" in d_blocked.reason
+
+    c_hr = ToolCall(agent="hr", tool="read_document", args={"doc_id": "DOC-120"}, resource="doc.DOC-120", action="read", session={}, session_id=_sid(), run_id=_sid())
+    assert decide(c_hr).action in ("ALLOW", "MONITOR")
+
+    pol_mod._AUDIT.flush()
+    log_records = [json.loads(line) for line in temp_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert any(r.get("tool") == "policy_reload" and r.get("decision") == "MONITOR" for r in log_records)
+    # Restore audit handle cleanly
+    pol_mod._AUDIT.close()

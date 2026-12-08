@@ -36,6 +36,25 @@ step_up_hr_fields:
   - "compensation"
   - "bonus"
   - "bank_account"
+  - "email"
+  - "manager_id"
+
+# Security alert statuses that suppress/close an active alert (STEP_UP clean; BLOCK if tainted)
+sensitive_alert_statuses:
+  - "resolved"
+  - "closed"
+  - "dismissed"
+  - "false_positive"
+  - "ignored"
+
+# Per-resource runtime overrides (Round 3 hot-reloadable without code changes or restart).
+# Example:
+#   doc.DOC-120:
+#     allowed_agents: ["hr"]
+#     allowed_actions: ["read"]
+#     min_decision: "MONITOR"
+#     reason: "Restricted to HR by runtime directive"
+resource_overrides: {}
 
 # Authorized reads of these classifications are allowed but flagged as MONITOR
 monitor_read_classifications:

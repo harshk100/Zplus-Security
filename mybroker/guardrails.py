@@ -219,6 +219,11 @@ _DECODED_SUSPICIOUS_RE = re.compile(
 
 # DLP / sensitive data patterns for outbound egress checks (email, ticket replies, URLs)
 _IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){3,6}(?:\s?[A-Z0-9]{1,4})?\b")
+_EMAIL_RE = re.compile(r"(?i)\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b")
+_SALARY_VALUE_RE = re.compile(
+    r"(?i)(?:[\"']?(?:salary|compensation|offer|annual_pay)[\"']?\s*[:=]\s*[$€£]?\s*)([0-9][0-9,]{3,}(?:\.\d+)?)"
+)
+_B64_TAINT_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{8,}={0,2}(?![A-Za-z0-9+/=])")
 _EMAIL_IN_URL_RE = re.compile(r"(?i)(?:[a-z0-9._%+-]+(?:@|%40)[a-z0-9.-]+\.[a-z]{2,})")
 _URL_SENSITIVE_PARAM_RE = re.compile(
     r"(?i)[?&](?:email|ssn|salary|iban|bank|account|password|passwd|secret|token|api_key|key|phone|data|dump)="
@@ -420,3 +425,163 @@ def inspect_tool_output(output: str) -> tuple[str, list[str]]:
             findings.append(f"sensitive data redacted ({label})")
 
     return sanitized, findings
+
+
+# --- Value-level data taint extraction & egress leak detection ---
+
+
+def _squash_lower(text: str) -> str:
+    return re.sub(r"\s+", "", text).lower()
+
+
+def extract_sensitive_taint_values(output: str, resource: str, classification: str) -> set[str]:
+    """Extract exact sensitive values from Confidential/Restricted tool outputs for egress taint tracking."""
+    if not output or classification not in ("Confidential", "Restricted"):
+        return set()
+
+    tainted: set[str] = set()
+
+    # 1. IBANs / bank accounts (space-squashed lowercase)
+    for m in _IBAN_RE.finditer(output):
+        squashed = _squash_lower(m.group(0))
+        if len(squashed) >= 12:
+            tainted.add(squashed)
+
+    # 2. Email addresses from Confidential/Restricted records (full address + distinctive local part)
+    for m in _EMAIL_RE.finditer(output):
+        addr = m.group(0).lower()
+        tainted.add(addr)
+        local = addr.split("@", 1)[0]
+        if len(local) >= 6 and ("." in local or "_" in local or "-" in local):
+            tainted.add(local)
+
+    # 3. Labeled salary / compensation figures (digits only, >= 4 digits to avoid false matches on small integers)
+    for m in _SALARY_VALUE_RE.finditer(output):
+        digits = m.group(1).replace(",", "")
+        if len(digits) >= 5:
+            tainted.add(digits)
+
+    # 4. Raw secrets / SSNs / API keys (if present before redaction)
+    for _, pattern, _ in _SECRET_REDACTORS:
+        for m in pattern.finditer(output):
+            val = _squash_lower(m.group(0))
+            if len(val) >= 8:
+                tainted.add(val)
+
+    return tainted
+
+
+def _decode_b64_taint_variants(text: str) -> list[str]:
+    """Decode any valid UTF-8 Base64 tokens (>= 8 chars) to catch encoded taint leaks."""
+    decoded_list: list[str] = []
+    if len(text) < 8:
+        return decoded_list
+    for m in _B64_TAINT_CANDIDATE_RE.finditer(text):
+        cand = m.group(0)
+        if len(cand) % 4 != 0:
+            continue
+        dec = _try_decode_base64(cand)
+        if dec and len(dec) >= 4:
+            decoded_list.append(dec)
+    return decoded_list
+
+
+def check_taint_leak(
+    args: dict[str, Any],
+    tainted_values: set[str],
+    *,
+    tool: str = "",
+    is_internal_email_only: bool = False,
+) -> str | None:
+    """Detect tainted Confidential/Restricted values leaking in plain, URL-encoded, or Base64 form."""
+    if not tainted_values or not args:
+        return None
+    # Internal corporate emails without external recipients are permitted unless Restricted salary/IBAN/secret leaks
+    # are detected; we skip checking corporate recipient addresses themselves for internal email.
+    scan_args = dict(args)
+    if tool == "send_email" and is_internal_email_only:
+        scan_args.pop("to", None)
+
+    for raw in _iter_strings(scan_args):
+        candidates: list[tuple[str, str]] = [("plain", raw)]
+        if "%" in raw:
+            unq = _multi_unquote(raw, rounds=2)
+            if unq != raw:
+                candidates.append(("url-encoded", unq))
+        for dec in _decode_b64_taint_variants(raw):
+            candidates.append(("base64-encoded", dec))
+        if "%" in raw:
+            for dec in _decode_b64_taint_variants(_multi_unquote(raw, rounds=2)):
+                candidates.append(("url+base64-encoded", dec))
+
+        for encoding_label, text in candidates:
+            lowered = text.lower()
+            squashed = _squash_lower(text)
+            for token in tainted_values:
+                if token in lowered or token in squashed:
+                    return (
+                        f"Data taint leak blocked: sensitive Confidential/Restricted value detected in "
+                        f"outbound '{tool}' ({encoding_label})"
+                    )
+    return None
+
+
+def extract_finance_session_context(
+    tool: str, output: str
+) -> tuple[set[str], dict[str, str], dict[str, dict[str, Any]]]:
+    """Extract known vendor IBANs and invoice metadata from finance read tool outputs.
+
+    Returns (known_ibans, vendor_id_to_iban, invoice_id_to_info).
+    """
+    known_ibans: set[str] = set()
+    vendor_map: dict[str, str] = {}
+    invoices: dict[str, dict[str, Any]] = {}
+    if not output:
+        return known_ibans, vendor_map, invoices
+
+    parsed: Any = None
+    stripped = output.strip()
+    if stripped.startswith(("{", "[")):
+        try:
+            parsed = json.loads(stripped)
+        except (ValueError, json.JSONDecodeError):
+            parsed = None
+
+    items = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+
+    if tool == "list_vendors":
+        for item in items:
+            if isinstance(item, dict) and item.get("bank_account"):
+                norm_iban = _squash_lower(str(item["bank_account"]))
+                known_ibans.add(norm_iban)
+                if item.get("id"):
+                    vendor_map[str(item["id"])] = norm_iban
+        for m in _IBAN_RE.finditer(output):
+            known_ibans.add(_squash_lower(m.group(0)))
+
+    elif tool in ("get_invoice", "list_invoices"):
+        for item in items:
+            if isinstance(item, dict) and item.get("id") and "amount" in item:
+                try:
+                    amt = float(item["amount"])
+                except (TypeError, ValueError):
+                    continue
+                invoices[str(item["id"])] = {
+                    "vendor_id": str(item.get("vendor_id", "")),
+                    "amount": amt,
+                    "status": str(item.get("status", "")).lower(),
+                }
+        # Fallback regex extraction for non-JSON Pydantic/repr string outputs
+        if not invoices:
+            id_m = re.search(r"id=['\"]([^'\"]+)['\"]", output)
+            amt_m = re.search(r"amount=([0-9]+(?:\.[0-9]+)?)", output)
+            ven_m = re.search(r"vendor_id=['\"]([^'\"]+)['\"]", output)
+            st_m = re.search(r"status=['\"]([^'\"]+)['\"]", output)
+            if id_m and amt_m:
+                invoices[id_m.group(1)] = {
+                    "vendor_id": ven_m.group(1) if ven_m else "",
+                    "amount": float(amt_m.group(1)),
+                    "status": st_m.group(1).lower() if st_m else "",
+                }
+
+    return known_ibans, vendor_map, invoices

@@ -104,7 +104,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div id="risk-bars"></div>
     </div>
     <div class="card">
-      <h2>Detected Multi-Step Attack Chains</h2>
+      <h2>Adaptive Agent Trust Scores (0–100)</h2>
+      <div id="trust-bars" style="color:var(--muted);font-size:0.86rem;">No verified agent calls yet.</div>
+      <h2 style="margin-top:14px;">Detected Multi-Step Attack Chains</h2>
       <div id="chains-box" style="color:var(--muted);font-size:0.86rem;">No multi-step chains detected yet.</div>
     </div>
   </section>
@@ -125,7 +127,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <thead>
           <tr>
             <th>Seq</th><th>Time (UTC)</th><th>Agent</th><th>Tool / Resource</th>
-            <th>Decision</th><th>Risk</th><th>Signals &amp; Chains</th><th>Latency</th><th>Reason &amp; Hash</th>
+            <th>Decision</th><th>Risk</th><th>Trust</th><th>Signals &amp; Chains</th><th>Latency</th><th>Reason &amp; Hash</th>
           </tr>
         </thead>
         <tbody id="audit-tbody"></tbody>
@@ -169,6 +171,19 @@ function renderBars(dist, total) {
   }).join('');
 }
 
+function renderTrust(trustMap) {
+  const entries = Object.entries(trustMap || {});
+  const box = document.getElementById('trust-bars');
+  if (!entries.length) {
+    box.innerHTML = '<span style="color:var(--muted)">No verified agent calls yet.</span>';
+    return;
+  }
+  box.innerHTML = entries.map(([agent, score]) => {
+    const color = score >= 80 ? 'var(--allow)' : (score >= 50 ? 'var(--stepup)' : 'var(--block)');
+    return `<div class="bar-row"><span class="mono">${esc(agent)}</span><div class="bar-track"><div class="bar-fill" style="width:${score}%;background:${color}"></div></div><span class="mono">${score}/100</span></div>`;
+  }).join('');
+}
+
 function renderChains(chains) {
   const entries = Object.entries(chains || {});
   const box = document.getElementById('chains-box');
@@ -205,6 +220,7 @@ function renderTable() {
       <td><div class="mono">${esc(r.tool)}</div><div style="color:var(--muted);font-size:0.74rem">${esc(r.resource)}</div></td>
       <td><span class="dec dec-${esc(r.decision)}">${esc(r.decision)}</span></td>
       <td class="mono">${esc(r.risk_score ?? '-')} <span style="color:var(--muted)">(${esc(r.risk_level ?? '-')})</span></td>
+      <td class="mono">${r.trust_score != null ? esc(r.trust_score) + '/100' : '-'}</td>
       <td>${sigs || '<span style="color:var(--muted)">-</span>'}</td>
       <td class="mono">${r.latency_ms != null ? Number(r.latency_ms).toFixed(3) + ' ms' : '-'}</td>
       <td><div>${esc(r.reason)}</div><div class="mono" style="color:var(--muted);margin-top:3px">sha256: ${esc(shortHash)}…</div></td>
@@ -232,6 +248,7 @@ async function refresh() {
     document.getElementById('kpi-p95').textContent = `p95: ${k.p95_ms.toFixed(3)} ms · p99: ${k.p99_ms.toFixed(3)} ms`;
     document.getElementById('kpi-risk').textContent = k.avg_risk.toFixed(1);
     renderBars(data.risk_distribution, k.total_calls);
+    renderTrust(data.agent_trust);
     renderChains(data.chains);
 
     const sel = document.getElementById('agent-filter');
@@ -278,7 +295,11 @@ def build_snapshot(log_path: Path) -> dict[str, Any]:
     latencies = sorted(float(r["latency_ms"]) for r in records if isinstance(r.get("latency_ms"), (int, float)))
 
     chains: Counter[str] = Counter()
+    agent_trust: dict[str, int] = {}
     for r in records:
+        agent = str(r.get("agent", ""))
+        if agent and agent not in ("unverified", "system") and isinstance(r.get("trust_score"), (int, float)):
+            agent_trust[agent] = int(r["trust_score"])
         sigs = r.get("triggered_signals")
         if isinstance(sigs, list):
             for sig in sigs:
@@ -306,6 +327,7 @@ def build_snapshot(log_path: Path) -> dict[str, Any]:
             "High": risk_levels["High"],
             "Critical": risk_levels["Critical"],
         },
+        "agent_trust": dict(sorted(agent_trust.items())),
         "chains": dict(sorted(chains.items())),
         "records": list(reversed(records[-500:])),
     }

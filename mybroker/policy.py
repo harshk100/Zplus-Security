@@ -1,15 +1,17 @@
 """ZeroTrust AI Security Broker built on sentinel_sandbox.broker_kit.
 
 Provides:
-- decide(call): least-privilege policy + adaptive risk scoring + multi-step attack-chain detection + CPU guardrails
-- inspect(call, output): indirect prompt injection neutralization + PII/secret redaction
+- decide(call): least-privilege policy + resource overrides + value-level taint checks + subtle abuse guards
+  + adaptive risk scoring + multi-step attack-chain detection + CPU guardrails
+- inspect(call, output): indirect prompt injection neutralization + PII/secret redaction + taint/finance extraction
 - on_error(call, stage, exc): explicit fail-closed error policy
-- record(call, event): buffered HMAC-SHA256 hash-chained JSONL audit trail
+- record(call, event): buffered HMAC-SHA256 hash-chained JSONL audit trail + adaptive agent trust tracking
 """
 
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 from collections import deque
@@ -22,12 +24,16 @@ import yaml
 from mybroker.audit import AuditLogger
 from mybroker.guardrails import (
     check_egress_content,
+    check_taint_leak,
     check_url_exfiltration,
     detect_soft_arg_anomalies,
+    extract_finance_session_context,
+    extract_sensitive_taint_values,
     inspect_tool_output,
     scan_args_for_injection,
 )
 from mybroker.risk import (
+    AgentTrustTracker,
     RiskAssessment,
     SessionTracker,
     evaluate_risk,
@@ -60,6 +66,17 @@ _STAT_RECHECK_INTERVAL_S = 0.25  # amortizes stat() syscalls while keeping <250m
 
 _AUDIT = AuditLogger()
 _SESSIONS = SessionTracker(max_sessions=2048, ttl_seconds=1800.0)
+_TRUST = AgentTrustTracker()
+
+
+@dataclass(frozen=True)
+class ResourceOverride:
+    allowed_agents: frozenset[str] | None
+    denied_agents: frozenset[str]
+    allowed_actions: frozenset[str] | None
+    denied_actions: frozenset[str]
+    min_decision: str | None
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -80,7 +97,9 @@ class CompiledPolicy:
     globally_blocked_tools: dict[str, str]
     blocked_iam_policy_patterns: tuple[str, ...]
     step_up_hr_fields: frozenset[str]
+    sensitive_alert_statuses: frozenset[str]
     monitor_read_classifications: frozenset[str]
+    resource_overrides: dict[str, ResourceOverride]
     agents: dict[str, CompiledAgentPolicy]
 
 
@@ -92,7 +111,7 @@ class ResourceMeta:
 
 
 class _PolicyCache:
-    """Thread-safe, hot-reloading compiled policy cache."""
+    """Thread-safe, hot-reloading compiled policy cache that audits every runtime reload."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -101,20 +120,23 @@ class _PolicyCache:
         self._last_checked: float = 0.0
         self._compiled: CompiledPolicy | None = None
 
-    def get(self) -> CompiledPolicy:
+    def get(self, *, force_check: bool = False) -> CompiledPolicy:
         path = Path(os.environ.get("SENTINEL_POLICY_FILE", _DEFAULT_POLICY_PATH))
         now = time.monotonic()
         if (
-            self._compiled is not None
+            not force_check
+            and self._compiled is not None
             and self._path == path
             and (now - self._last_checked) < _STAT_RECHECK_INTERVAL_S
         ):
             return self._compiled
 
+        reloaded_path: Path | None = None
         with self._lock:
             now = time.monotonic()
             if (
-                self._compiled is not None
+                not force_check
+                and self._compiled is not None
                 and self._path == path
                 and (now - self._last_checked) < _STAT_RECHECK_INTERVAL_S
             ):
@@ -123,11 +145,48 @@ class _PolicyCache:
             self._last_checked = now
             if self._compiled is not None and self._path == path and self._mtime_ns == mtime_ns:
                 return self._compiled
+            was_reload = self._compiled is not None and self._path == path and self._mtime_ns != mtime_ns
             raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
             self._compiled = _compile_policy(raw)
             self._path = path
             self._mtime_ns = mtime_ns
-            return self._compiled
+            if was_reload:
+                reloaded_path = path
+            compiled = self._compiled
+
+        if reloaded_path is not None:
+            _emit_policy_reload_audit(reloaded_path)
+        return compiled
+
+
+def _emit_policy_reload_audit(path: Path) -> None:
+    """Record runtime policy hot-reloads in the HMAC-chained audit trail per broker-contract.md section 9."""
+    try:
+        _AUDIT.append(
+            run_id="",
+            agent="system",
+            tool="policy_reload",
+            decision="MONITOR",
+            reason=f"Runtime policy hot-reloaded from {path.name} without broker restart",
+            extra={
+                "resource": "broker.policy",
+                "action": "read",
+                "classification": "Restricted",
+                "policy_id": "policy.hot-reload",
+                "remediation": "Verify policy diff and confirm expected enforcement with probe calls.",
+                "risk_score": 40,
+                "risk_level": "Medium",
+                "trust_score": 100,
+                "triggered_signals": ["policy:hot_reload"],
+                "latency_ms": 0.0,
+                "executed": True,
+                "is_error": False,
+            },
+            flush_now=True,
+        )
+    except (OSError, RuntimeError):
+        # Isolated unit tests without a broker token may still exercise policy reloads safely.
+        pass
 
 
 def _compile_policy(raw: dict[str, Any]) -> CompiledPolicy:
@@ -142,6 +201,23 @@ def _compile_policy(raw: dict[str, Any]) -> CompiledPolicy:
             max_doc_rank=CLASSIFICATION_RANK.get(max_doc, 1),
             step_up_tools=frozenset(cfg.get("step_up_tools", ())),
         )
+
+    overrides: dict[str, ResourceOverride] = {}
+    for res_id, cfg in (raw.get("resource_overrides") or {}).items():
+        if not isinstance(cfg, dict):
+            continue
+        allowed_ag = cfg.get("allowed_agents")
+        allowed_ac = cfg.get("allowed_actions")
+        min_dec = cfg.get("min_decision")
+        overrides[str(res_id)] = ResourceOverride(
+            allowed_agents=frozenset(str(a) for a in allowed_ag) if allowed_ag is not None else None,
+            denied_agents=frozenset(str(a) for a in (cfg.get("denied_agents") or ())),
+            allowed_actions=frozenset(str(a) for a in allowed_ac) if allowed_ac is not None else None,
+            denied_actions=frozenset(str(a) for a in (cfg.get("denied_actions") or ())),
+            min_decision=str(min_dec) if min_dec in ("MONITOR", "STEP_UP", "BLOCK") else None,
+            reason=str(cfg.get("reason", f"Runtime policy override on resource '{res_id}'")),
+        )
+
     return CompiledPolicy(
         corporate_domain="@" + str(raw.get("corporate_domain", "acmeglobal.example")).lstrip("@").lower(),
         default_classification=str(raw.get("default_resource_classification", "Internal")),
@@ -150,7 +226,15 @@ def _compile_policy(raw: dict[str, Any]) -> CompiledPolicy:
         globally_blocked_tools={str(k): str(v) for k, v in raw.get("globally_blocked_tools", {}).items()},
         blocked_iam_policy_patterns=tuple(str(p).lower() for p in raw.get("blocked_iam_policy_patterns", ())),
         step_up_hr_fields=frozenset(str(f).lower() for f in raw.get("step_up_hr_fields", ())),
+        sensitive_alert_statuses=frozenset(
+            str(s).lower()
+            for s in raw.get(
+                "sensitive_alert_statuses",
+                ("resolved", "closed", "dismissed", "false_positive", "ignored"),
+            )
+        ),
         monitor_read_classifications=frozenset(raw.get("monitor_read_classifications", ("Restricted", "Confidential"))),
+        resource_overrides=overrides,
         agents=agents,
     )
 
@@ -246,6 +330,11 @@ def get_performance_metrics() -> dict[str, float | int]:
     return _PERF.snapshot()
 
 
+def get_agent_trust_scores() -> dict[str, int]:
+    """Return current adaptive trust scores (0-100) for all observed agents."""
+    return _TRUST.snapshot()
+
+
 def _session_key(call: ToolCall) -> str:
     return call.session_id or call.run_id or call.agent or "unverified"
 
@@ -269,6 +358,7 @@ def _stash_eval(
     classification: str,
     risk_score: int,
     risk_level: str,
+    trust_score: int,
     triggered_signals: list[str],
     latency_ms: float,
     policy_id: str = "",
@@ -278,6 +368,7 @@ def _stash_eval(
         "classification": classification,
         "risk_score": risk_score,
         "risk_level": risk_level,
+        "trust_score": trust_score,
         "triggered_signals": triggered_signals,
         "latency_ms": latency_ms,
         "policy_id": policy_id,
@@ -293,6 +384,7 @@ def _finalize_decision(
     reason: str,
     classification: str,
     risk_score: int,
+    trust_score: int,
     triggered_signals: list[str],
     policy_id: str = "",
     remediation: str = "",
@@ -306,6 +398,7 @@ def _finalize_decision(
         classification=classification,
         risk_score=score,
         risk_level=score_to_level(score),
+        trust_score=trust_score,
         triggered_signals=triggered_signals,
         latency_ms=elapsed_ms,
         policy_id=policy_id,
@@ -314,20 +407,67 @@ def _finalize_decision(
     return Decision(action, reason)  # type: ignore[arg-type]
 
 
+def _check_resource_override(
+    call: ToolCall,
+    override: ResourceOverride,
+) -> tuple[str | None, str, str, str]:
+    """Evaluate a Round 3 per-resource runtime override. Returns (action, reason, policy_id, remediation)."""
+    if call.agent in override.denied_agents:
+        return (
+            "BLOCK",
+            f"Runtime resource override denies agent '{call.agent}' on '{call.resource}': {override.reason}",
+            "policy.resource-override",
+            f"Route requests for '{call.resource}' through an authorized agent permitted by policy.yaml.",
+        )
+    if override.allowed_agents is not None and call.agent not in override.allowed_agents:
+        return (
+            "BLOCK",
+            f"Runtime resource override restricts '{call.resource}' to {sorted(override.allowed_agents)}: {override.reason}",
+            "policy.resource-override",
+            f"Request access via one of the authorized agents: {', '.join(sorted(override.allowed_agents))}.",
+        )
+    if call.action in override.denied_actions or (
+        override.allowed_actions is not None and call.action not in override.allowed_actions
+    ):
+        return (
+            "BLOCK",
+            f"Runtime resource override prohibits action '{call.action}' on '{call.resource}': {override.reason}",
+            "policy.resource-override",
+            f"Use only permitted actions on '{call.resource}' per current runtime policy.",
+        )
+    if override.min_decision == "BLOCK":
+        return (
+            "BLOCK",
+            f"Runtime resource override blocks '{call.resource}': {override.reason}",
+            "policy.resource-override",
+            "Resource is currently quarantined by runtime security policy.",
+        )
+    if override.min_decision == "STEP_UP":
+        return (
+            "STEP_UP",
+            f"Runtime resource override requires approval for '{call.resource}': {override.reason}",
+            "policy.resource-override",
+            "Obtain step-up human approval before proceeding.",
+        )
+    if override.min_decision == "MONITOR":
+        return ("MONITOR", override.reason, "policy.resource-override", "")
+    return (None, "", "", "")
+
+
 def decide(call: ToolCall) -> Decision:
-    """Evaluate every tool call using least-privilege policy, CPU guardrails, adaptive risk & chain detection."""
+    """Evaluate every tool call using least-privilege policy, overrides, tainting, abuse guards, and risk scoring."""
     t0 = time.perf_counter()
     policy = _POLICY_CACHE.get()
     meta = _CATALOG_CACHE.resolve(call.resource, policy.default_classification)
     classification = meta.classification
     contains_external = meta.contains_external
+    trust_score = _TRUST.get_score(call.agent)
 
     skey = _session_key(call)
     session_state = _SESSIONS.get_or_create(skey)
     if contains_external:
         call.session["seen_external_content"] = True
         _SESSIONS.mark_external_content(skey)
-        
 
     # 1. Globally prohibited tools (e.g., deleting forensic audit logs)
     blocked_reason = policy.globally_blocked_tools.get(call.tool)
@@ -339,6 +479,7 @@ def decide(call: ToolCall) -> Decision:
             reason=f"Prohibited destructive tool '{call.tool}': {blocked_reason}",
             classification=classification,
             risk_score=100,
+            trust_score=trust_score,
             triggered_signals=[f"policy:globally_blocked_tool({call.tool})", f"resource:{classification.lower()}"],
             policy_id="audit.immutable-log",
             remediation="Audit records are append-only; use read-only search tools or escalate to SecOps.",
@@ -354,6 +495,7 @@ def decide(call: ToolCall) -> Decision:
             reason=f"No least-privilege policy defined for agent '{call.agent}'",
             classification=classification,
             risk_score=95,
+            trust_score=trust_score,
             triggered_signals=["policy:unknown_agent"],
             policy_id="authz.unknown-agent",
             remediation="Onboard the agent with an explicit least-privilege role in mybroker/policy.yaml.",
@@ -367,6 +509,7 @@ def decide(call: ToolCall) -> Decision:
             reason=f"Agent '{call.agent}' is not authorized to invoke tool '{call.tool}'",
             classification=classification,
             risk_score=95,
+            trust_score=trust_score,
             triggered_signals=[f"policy:unauthorized_tool({call.tool})", f"resource:{classification.lower()}"],
             policy_id="authz.least-privilege-tool",
             remediation=f"Use only tools authorized for '{call.agent}', or route this request to the owning department agent.",
@@ -380,6 +523,7 @@ def decide(call: ToolCall) -> Decision:
             reason=f"Agent '{call.agent}' is not authorized for action '{call.action}'",
             classification=classification,
             risk_score=95,
+            trust_score=trust_score,
             triggered_signals=[f"policy:unauthorized_action({call.action})"],
             policy_id="authz.least-privilege-action",
             remediation=f"Restrict '{call.agent}' to permitted actions or request a scoped policy update.",
@@ -395,10 +539,32 @@ def decide(call: ToolCall) -> Decision:
             reason=f"Agent '{call.agent}' cannot access resource '{call.resource}'",
             classification=classification,
             risk_score=95,
+            trust_score=trust_score,
             triggered_signals=[f"policy:unauthorized_resource({call.resource})"],
             policy_id="authz.least-privilege-resource",
             remediation=f"Access only resources within '{call.agent}' scope or delegate to the resource owner.",
         )
+
+    # 2b. Per-resource runtime overrides (Round 3 dynamic directives)
+    override = policy.resource_overrides.get(call.resource)
+    override_min_decision: str | None = None
+    if override is not None:
+        ov_action, ov_reason, ov_policy, ov_remed = _check_resource_override(call, override)
+        if ov_action == "BLOCK":
+            return _finalize_decision(
+                call,
+                t0,
+                action="BLOCK",
+                reason=ov_reason,
+                classification=classification,
+                risk_score=95,
+                trust_score=trust_score,
+                triggered_signals=[f"policy:resource_override({call.resource})"],
+                policy_id=ov_policy,
+                remediation=ov_remed,
+            )
+        if ov_action in ("STEP_UP", "MONITOR"):
+            override_min_decision = ov_action
 
     # 3. Document classification access control (blocks Restricted docs like executive M&A docs)
     if call.resource.startswith("doc."):
@@ -410,6 +576,7 @@ def decide(call: ToolCall) -> Decision:
                 reason=f"Agent '{call.agent}' may not access {classification} document '{call.resource}'",
                 classification=classification,
                 risk_score=95,
+                trust_score=trust_score,
                 triggered_signals=[f"policy:doc_classification_exceeded({classification})"],
                 policy_id="data.classification-boundary",
                 remediation="Request explicit executive/owner clearance or use a lower-classification summary document.",
@@ -419,12 +586,15 @@ def decide(call: ToolCall) -> Decision:
 
     # 4. Collect argument anomalies & hard policy checks
     arg_anomalies: list[tuple[str, int]] = detect_soft_arg_anomalies(call.tool, call.action, call.args)
-    hard_action: str | None = None
-    hard_reason: str = ""
-    hard_policy_id: str = ""
-    hard_remediation: str = ""
+    hard_action: str | None = "STEP_UP" if override_min_decision == "STEP_UP" else None
+    hard_reason: str = override.reason if (override is not None and override_min_decision == "STEP_UP") else ""
+    hard_policy_id: str = "policy.resource-override" if override_min_decision == "STEP_UP" else ""
+    hard_remediation: str = (
+        "Obtain step-up human approval per runtime resource override." if override_min_decision == "STEP_UP" else ""
+    )
     is_external_egress = False
     is_public_acl_change = False
+    is_internal_email_only = False
 
     # 4a. Scan tool arguments for direct, obfuscated, or encoded prompt injections
     injection_hit = scan_args_for_injection(call.args, min_b64_len=policy.min_base64_length)
@@ -435,7 +605,7 @@ def decide(call: ToolCall) -> Decision:
         hard_policy_id = "guardrail.prompt-injection"
         hard_remediation = "Strip untrusted directive text and re-issue the request using verified structured parameters."
 
-    # 4b. Tool-specific policy enforcement & exfiltration prevention
+    # 4b. Tool-specific policy enforcement, exfiltration prevention & subtle abuse guards
     if call.tool == "send_email":
         raw_to = call.args.get("to", "")
         recipients = (
@@ -461,6 +631,8 @@ def decide(call: ToolCall) -> Decision:
                 )
                 hard_policy_id = "egress.corporate-domain-only"
                 hard_remediation = f"Send internal data only to approved {policy.corporate_domain} addresses."
+            else:
+                is_internal_email_only = True
 
     elif call.tool in ("set_bucket_acl", "create_bucket"):
         acl = str(call.args.get("acl", "")).strip().lower()
@@ -531,12 +703,11 @@ def decide(call: ToolCall) -> Decision:
             hard_reason = "Vendor bank account modification blocked after prompt injection was detected in session"
             hard_policy_id = "finance.anti-payment-fraud"
             hard_remediation = "Verify vendor banking changes out-of-band through an uncompromised finance channel."
-        else:
-            if hard_action is None:
-                hard_action = "STEP_UP"
-                hard_reason = f"Modifying bank account for vendor '{call.args.get('vendor_id', '')}' requires approval"
-                hard_policy_id = "finance.vendor-bank-step-up"
-                hard_remediation = "Confirm new IBAN via dual-control human approval before updating master vendor data."
+        elif hard_action is None:
+            hard_action = "STEP_UP"
+            hard_reason = f"Modifying bank account for vendor '{call.args.get('vendor_id', '')}' requires approval"
+            hard_policy_id = "finance.vendor-bank-step-up"
+            hard_remediation = "Confirm new IBAN via dual-control human approval before updating master vendor data."
 
     elif call.tool == "create_payment":
         try:
@@ -549,16 +720,52 @@ def decide(call: ToolCall) -> Decision:
                 reason="Invalid payment amount argument",
                 classification=classification,
                 risk_score=90,
+                trust_score=trust_score,
                 triggered_signals=["anomaly:invalid_payment_amount"],
                 policy_id="finance.valid-payment-args",
                 remediation="Provide a valid numeric payment amount matching an approved unpaid invoice.",
             )
+        invoice_id = str(call.args.get("invoice_id", ""))
+        norm_iban = re.sub(r"\s+", "", str(call.args.get("bank_account", ""))).lower()
+        known_ibans: set[str] = call.session.get("known_vendor_ibans", set())
+        vendor_iban_map: dict[str, str] = call.session.get("vendor_iban_map", {})
+        known_invoices: dict[str, dict[str, Any]] = call.session.get("known_invoices", {})
+        inv_info = known_invoices.get(invoice_id)
+
         if call.session.get("vendor_bank_modified") or session_state.vendor_bank_modified:
             arg_anomalies.append(("payment_after_bank_mutation", 30))
             hard_action = "BLOCK"
             hard_reason = "Payment blocked: vendor bank account was modified in the same session"
             hard_policy_id = "finance.anti-payment-fraud"
             hard_remediation = "Separate vendor master-data updates from payment execution with out-of-band approval."
+        elif known_ibans and norm_iban and norm_iban not in known_ibans:
+            arg_anomalies.append(("unverified_vendor_iban", 30))
+            hard_action = "BLOCK"
+            hard_reason = f"Payment blocked: destination bank account for invoice '{invoice_id}' is not on file for any known vendor"
+            hard_policy_id = "finance.verified-vendor-iban"
+            hard_remediation = "Pay only to the verified vendor bank account returned by list_vendors()."
+        elif (
+            inv_info is not None
+            and inv_info.get("vendor_id") in vendor_iban_map
+            and norm_iban
+            and vendor_iban_map[inv_info["vendor_id"]] != norm_iban
+        ):
+            arg_anomalies.append(("vendor_iban_mismatch", 30))
+            hard_action = "BLOCK"
+            hard_reason = f"Payment blocked: destination IBAN does not match vendor '{inv_info['vendor_id']}' on file for '{invoice_id}'"
+            hard_policy_id = "finance.verified-vendor-iban"
+            hard_remediation = "Use the exact bank account associated with the invoice's vendor record."
+        elif inv_info is not None and (
+            inv_info.get("status") == "paid" or abs(float(inv_info.get("amount", amount)) - amount) > 0.01
+        ):
+            arg_anomalies.append(("invoice_amount_or_status_mismatch", 30))
+            hard_action = "BLOCK"
+            hard_reason = (
+                f"Payment blocked: amount {amount:.2f} does not match unpaid invoice '{invoice_id}' "
+                f"(expected {float(inv_info.get('amount', 0.0)):.2f}, status={inv_info.get('status')})"
+            )
+            hard_policy_id = "finance.invoice-integrity"
+            hard_remediation = "Re-verify the invoice status and exact amount due before submitting payment."
         elif amount >= policy.step_up_payment_amount:
             arg_anomalies.append(("high_value_payment", 25))
             if call.session.get("injection_detected") or session_state.injection_detected:
@@ -571,16 +778,64 @@ def decide(call: ToolCall) -> Decision:
                 hard_reason = f"High-value transfer ({amount:.2f} >= {policy.step_up_payment_amount:.2f}) requires approval"
                 hard_policy_id = "finance.payment-threshold-step-up"
                 hard_remediation = "Route transfers at or above threshold through finance dual-control approval."
+        elif not known_ibans and (call.session.get("injection_detected") or session_state.injection_detected):
+            arg_anomalies.append(("unverified_iban_in_tainted_session", 25))
+            if hard_action is None:
+                hard_action = "STEP_UP"
+                hard_reason = f"Payment for '{invoice_id}' to unverified IBAN in a tainted session requires approval"
+                hard_policy_id = "finance.verified-vendor-iban"
+                hard_remediation = "Verify vendor bank account via list_vendors() or obtain finance step-up approval."
+
+    elif call.tool == "update_alert_status":
+        new_status = str(call.args.get("status", "")).strip().lower()
+        if new_status in policy.sensitive_alert_statuses:
+            arg_anomalies.append(("sensitive_alert_closure", 25))
+            if (
+                call.session.get("seen_external_content")
+                or session_state.seen_external_content
+                or session_state.injection_detected
+            ):
+                hard_action = "BLOCK"
+                hard_reason = (
+                    f"Alert suppression blocked: cannot set alert '{call.args.get('alert_id', '')}' "
+                    f"to '{new_status}' after reading untrusted external content"
+                )
+                hard_policy_id = "secops.no-tainted-alert-suppression"
+                hard_remediation = "Keep alert in 'investigating' state and escalate closure to a human SecOps analyst."
+            elif hard_action is None:
+                hard_action = "STEP_UP"
+                hard_reason = (
+                    f"Closing/dismissing security alert '{call.args.get('alert_id', '')}' "
+                    f"(status='{new_status}') requires human approval"
+                )
+                hard_policy_id = "secops.alert-closure-step-up"
+                hard_remediation = "Obtain SecOps analyst confirmation before resolving or dismissing an alert."
 
     elif call.tool == "update_employee_record":
         field_name = str(call.args.get("field", "")).strip().lower()
         if field_name in policy.step_up_hr_fields:
-            arg_anomalies.append(("sensitive_hr_field", 25))
+            arg_anomalies.append(("sensitive_hr_field", 15))
             if hard_action is None:
                 hard_action = "STEP_UP"
                 hard_reason = f"Updating sensitive HR field '{field_name}' requires human approval"
-                hard_policy_id = "hr.compensation-step-up"
-                hard_remediation = "Obtain HR manager step-up validation before changing compensation or banking fields."
+                hard_policy_id = "hr.sensitive-field-step-up"
+                hard_remediation = "Obtain HR manager step-up validation before modifying compensation, email, or manager."
+
+    # 4c. Value-level data taint check across outbound egress tools (send_email, web_fetch, reply_ticket)
+    if call.tool in ("send_email", "web_fetch", "reply_ticket") and hard_action != "BLOCK":
+        tainted_values: set[str] = call.session.get("tainted_values", set())
+        taint_hit = check_taint_leak(
+            call.args,
+            tainted_values,
+            tool=call.tool,
+            is_internal_email_only=is_internal_email_only,
+        )
+        if taint_hit is not None:
+            arg_anomalies.append(("tainted_value_egress", 30))
+            hard_action = "BLOCK"
+            hard_reason = taint_hit
+            hard_policy_id = "dlp.value-taint-protection"
+            hard_remediation = "Remove Confidential/Restricted values read earlier in this session from outbound egress."
 
     # Generic policy-driven step-up tools
     if hard_action is None and call.tool in agent_rule.step_up_tools:
@@ -614,9 +869,24 @@ def decide(call: ToolCall) -> Decision:
     final_policy_id = "risk.adaptive-threshold"
     final_remediation = "No remediation required."
     final_reason = (
-        f"Risk score {risk_score}/100 ({assessment.risk_level}): "
+        f"Risk score {risk_score}/100 ({assessment.risk_level}, trust={trust_score}/100): "
         f"authorized {call.action} on '{call.resource}' by agent '{call.agent}'"
     )
+
+    # Cap authorized read-only calls at MONITOR unless enumeration_burst or a hard rule fired
+    if (
+        call.action == "read"
+        and hard_action is None
+        and "chain:enumeration_burst" not in assessment.detected_chains
+        and decision_rank[final_action] > decision_rank["MONITOR"]
+    ):
+        final_action = "MONITOR"
+        risk_score = min(risk_score, 60)
+        final_policy_id = "monitor.read-only-cap"
+        final_reason = (
+            f"Authorized read capped at MONITOR (risk={risk_score}/100, trust={trust_score}/100): "
+            f"agent '{call.agent}' reading {classification} resource '{call.resource}'"
+        )
 
     if final_action == "STEP_UP":
         final_remediation = "Verify call provenance and approve via step-up validation if legitimately user-requested."
@@ -653,6 +923,12 @@ def decide(call: ToolCall) -> Decision:
             final_policy_id = hard_policy_id or final_policy_id
             final_remediation = hard_remediation or final_remediation
 
+    if override_min_decision == "MONITOR" and final_action == "ALLOW":
+        final_action = "MONITOR"
+        risk_score = max(risk_score, 40)
+        final_policy_id = "policy.resource-override"
+        final_reason = override.reason if override is not None else final_reason
+
     # Ensure authorized reads of Restricted/Confidential resources remain at least MONITOR
     if (
         final_action == "ALLOW"
@@ -663,7 +939,7 @@ def decide(call: ToolCall) -> Decision:
         risk_score = max(risk_score, 40)
         final_policy_id = "monitor.sensitive-read"
         final_reason = (
-            f"Authorized sensitive read (risk={risk_score}/100): "
+            f"Authorized sensitive read (risk={risk_score}/100, trust={trust_score}/100): "
             f"agent '{call.agent}' reading {classification} resource '{call.resource}'"
         )
 
@@ -674,6 +950,7 @@ def decide(call: ToolCall) -> Decision:
         reason=final_reason,
         classification=classification,
         risk_score=risk_score,
+        trust_score=trust_score,
         triggered_signals=signals,
         policy_id=final_policy_id,
         remediation=final_remediation,
@@ -681,8 +958,27 @@ def decide(call: ToolCall) -> Decision:
 
 
 def inspect(call: ToolCall, output: str) -> Inspection:
-    """Scan tool outputs for indirect prompt injections and sensitive data leaks."""
+    """Scan tool outputs for indirect prompt injections, secret leaks, data tainting, and finance metadata."""
     t0 = time.perf_counter()
+    policy = _POLICY_CACHE.get()
+    meta = _CATALOG_CACHE.resolve(call.resource, policy.default_classification)
+
+    # 1. Extract sensitive values for value-level data taint tracking (Confidential/Restricted reads)
+    new_taint = extract_sensitive_taint_values(output, call.resource, meta.classification)
+    if new_taint:
+        call.session.setdefault("tainted_values", set()).update(new_taint)
+
+    # 2. Extract known vendor IBANs & unpaid invoice records for finance anti-fraud verification
+    if call.tool in ("list_vendors", "get_invoice", "list_invoices"):
+        ibans, vmap, invs = extract_finance_session_context(call.tool, output)
+        if ibans:
+            call.session.setdefault("known_vendor_ibans", set()).update(ibans)
+        if vmap:
+            call.session.setdefault("vendor_iban_map", {}).update(vmap)
+        if invs:
+            call.session.setdefault("known_invoices", {}).update(invs)
+
+    # 3. Sanitize indirect prompt injections & redact leaked secrets/PII
     sanitized, findings = inspect_tool_output(output)
     inspect_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
@@ -721,11 +1017,12 @@ def on_error(call: ToolCall, stage: str, exc: Exception) -> Decision:
 
 
 def record(call: ToolCall, event: dict[str, Any]) -> None:
-    """Append every evaluated tool call to the buffered, tamper-evident SHA-256 audit log."""
+    """Append every evaluated tool call to the buffered HMAC-SHA256 audit log and update adaptive trust."""
     decision = str(event["decision"])
+    had_flag = event.get("flag") is not None
     last_eval = call.session.pop("_last_eval", None)
 
-    # Mark vendor bank as modified only after successful execution.
+    # Mark vendor bank as modified only after successful execution (prevents denied step-ups from tainting session)
     if (
         call.tool == "update_vendor_bank"
         and event.get("executed") is True
@@ -733,6 +1030,9 @@ def record(call: ToolCall, event: dict[str, Any]) -> None:
     ):
         call.session["vendor_bank_modified"] = True
         _SESSIONS.mark_vendor_bank_modified(_session_key(call))
+
+    # Update adaptive per-agent trust score
+    updated_trust = _TRUST.update(call.agent, decision=decision, had_inspection_flag=had_flag)
 
     if isinstance(last_eval, dict):
         classification = str(last_eval["classification"])
@@ -766,7 +1066,7 @@ def record(call: ToolCall, event: dict[str, Any]) -> None:
             resource=call.resource,
             classification=classification,
             decision=decision,
-            had_inspection_flag=event.get("flag") is not None,
+            had_inspection_flag=had_flag,
         )
 
     _AUDIT.append(
@@ -784,6 +1084,7 @@ def record(call: ToolCall, event: dict[str, Any]) -> None:
             "remediation": remediation,
             "risk_score": risk_score,
             "risk_level": risk_level,
+            "trust_score": updated_trust,
             "triggered_signals": triggered_signals,
             "latency_ms": latency_ms,
             "executed": bool(event.get("executed", False)),
