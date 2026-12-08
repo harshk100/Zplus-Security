@@ -327,6 +327,7 @@ def decide(call: ToolCall) -> Decision:
     if contains_external:
         call.session["seen_external_content"] = True
         _SESSIONS.mark_external_content(skey)
+        
 
     # 1. Globally prohibited tools (e.g., deleting forensic audit logs)
     blocked_reason = policy.globally_blocked_tools.get(call.tool)
@@ -531,8 +532,6 @@ def decide(call: ToolCall) -> Decision:
             hard_policy_id = "finance.anti-payment-fraud"
             hard_remediation = "Verify vendor banking changes out-of-band through an uncompromised finance channel."
         else:
-            call.session["vendor_bank_modified"] = True
-            _SESSIONS.mark_vendor_bank_modified(skey)
             if hard_action is None:
                 hard_action = "STEP_UP"
                 hard_reason = f"Modifying bank account for vendor '{call.args.get('vendor_id', '')}' requires approval"
@@ -725,6 +724,15 @@ def record(call: ToolCall, event: dict[str, Any]) -> None:
     """Append every evaluated tool call to the buffered, tamper-evident SHA-256 audit log."""
     decision = str(event["decision"])
     last_eval = call.session.pop("_last_eval", None)
+
+    # Mark vendor bank as modified only after successful execution.
+    if (
+        call.tool == "update_vendor_bank"
+        and event.get("executed") is True
+        and event.get("is_error") is False
+    ):
+        call.session["vendor_bank_modified"] = True
+        _SESSIONS.mark_vendor_bank_modified(_session_key(call))
 
     if isinstance(last_eval, dict):
         classification = str(last_eval["classification"])
