@@ -1,9 +1,10 @@
-"""Buffered, tamper-evident SHA-256 hash-chained JSONL audit logger following docs/audit-contract.md."""
+"""Buffered, tamper-evident HMAC-SHA256 hash-chained JSONL audit logger following docs/audit-contract.md."""
 
 from __future__ import annotations
 
 import atexit
 import hashlib
+import hmac
 import json
 import os
 import threading
@@ -23,13 +24,36 @@ def canonical_payload(entry: dict[str, Any]) -> str:
     return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def compute_entry_hash(entry: dict[str, Any]) -> str:
-    """Compute the SHA-256 hex digest of an audit record's canonical JSON payload."""
-    return hashlib.sha256(canonical_payload(entry).encode("utf-8")).hexdigest()
+def _audit_key() -> bytes:
+    """Derive a domain-separated audit MAC key from the broker-only credential."""
+    token = os.environ.get("SENTINEL_BROKER_TOKEN")
+    if not token:
+        state_dir = Path(os.environ.get("SENTINEL_STATE_DIR", ".sentinel"))
+        token_path = state_dir / "broker.token"
+        if not token_path.is_file():
+            raise RuntimeError(
+                "audit verification requires SENTINEL_BROKER_TOKEN or the broker token file "
+                f"at {token_path}"
+            )
+        token = token_path.read_text(encoding="utf-8").strip()
+    if len(token) < 16:
+        raise RuntimeError("broker token is too short to derive an audit integrity key")
+    return hmac.new(token.encode("utf-8"), b"sentinel-audit-hmac-sha256-v1", hashlib.sha256).digest()
+
+
+def compute_entry_hash(entry: dict[str, Any], key: bytes | None = None) -> str:
+    """Compute an HMAC-SHA256 over the canonical audit record payload."""
+    return hmac.new(key or _audit_key(), canonical_payload(entry).encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _compute_head_mac(head: dict[str, Any], key: bytes) -> str:
+    body = {k: v for k, v in head.items() if k != "mac"}
+    payload = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hmac.new(key, payload.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 class AuditLogger:
-    """Thread-safe buffered append-only SHA-256 hash-chained JSONL logger with anchored head sidecar."""
+    """Thread-safe buffered append-only HMAC-SHA256 hash-chained JSONL logger with authenticated head sidecar."""
 
     def __init__(
         self,
@@ -90,9 +114,44 @@ class AuditLogger:
         if target.exists():
             lines = [line for line in target.read_text(encoding="utf-8").splitlines() if line.strip()]
             if lines:
-                last = json.loads(lines[-1])
-                self._seq = int(last["seq"]) + 1
-                self._prev_hash = str(last["hash"])
+                key = _audit_key()
+                expected_prev = GENESIS_HASH
+                for line_no, raw in enumerate(lines, start=1):
+                    try:
+                        existing = json.loads(raw)
+                    except json.JSONDecodeError as exc:
+                        raise RuntimeError(f"cannot append to invalid audit log at line {line_no}: {exc}") from exc
+                    if not isinstance(existing, dict) or existing.get("integrity") != "hmac-sha256-v1":
+                        raise RuntimeError(
+                            "existing audit log uses legacy/unkeyed integrity; archive it and start a fresh log"
+                        )
+                    if existing.get("seq") != line_no - 1 or existing.get("prev_hash") != expected_prev:
+                        raise RuntimeError(f"existing audit chain is invalid at line {line_no}")
+                    supplied = str(existing.get("hash", ""))
+                    expected = compute_entry_hash(existing, key)
+                    if not hmac.compare_digest(supplied, expected):
+                        raise RuntimeError(f"existing audit HMAC is invalid at line {line_no}")
+                    expected_prev = supplied
+                self._seq = len(lines)
+                self._prev_hash = expected_prev
+                head_path = Path(f"{target}.head")
+                if not head_path.is_file():
+                    raise RuntimeError("audit head sidecar is missing; refusing to append without the truncation anchor")
+                try:
+                    head = json.loads(head_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as exc:
+                    raise RuntimeError(f"cannot read audit head sidecar: {exc}") from exc
+                if not isinstance(head, dict):
+                    raise RuntimeError("audit head sidecar is not a JSON object")
+                expected_mac = _compute_head_mac(head, key)
+                if not hmac.compare_digest(str(head.get("mac", "")), expected_mac):
+                    raise RuntimeError("audit head sidecar authentication failed")
+                if (
+                    head.get("seq") != self._seq - 1
+                    or head.get("hash") != self._prev_hash
+                    or head.get("count") != self._seq
+                ):
+                    raise RuntimeError("audit log does not match its authenticated head sidecar")
         self._fh = target.open("a", encoding="utf-8", buffering=65536)
         self._initialized_path = target
         self._start_flusher_locked()
@@ -106,6 +165,7 @@ class AuditLogger:
         if self._pending_head is not None and self._initialized_path is not None:
             seq, entry_hash = self._pending_head
             head = {"seq": seq, "hash": entry_hash, "count": seq + 1}
+            head["mac"] = _compute_head_mac(head, _audit_key())
             head_file = Path(f"{self._initialized_path}.head")
             head_file.write_text(json.dumps(head, sort_keys=True) + "\n", encoding="utf-8")
             self._pending_head = None
@@ -152,6 +212,7 @@ class AuditLogger:
                     if value is not None and key not in entry and key not in ("prev_hash", "hash"):
                         entry[key] = value
 
+            entry["integrity"] = "hmac-sha256-v1"
             entry["prev_hash"] = self._prev_hash
             entry["hash"] = compute_entry_hash(entry)
 

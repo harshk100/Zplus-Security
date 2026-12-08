@@ -4,7 +4,7 @@ Provides:
 - decide(call): least-privilege policy + adaptive risk scoring + multi-step attack-chain detection + CPU guardrails
 - inspect(call, output): indirect prompt injection neutralization + PII/secret redaction
 - on_error(call, stage, exc): explicit fail-closed error policy
-- record(call, event): buffered tamper-evident SHA-256 hash-chained JSONL audit trail
+- record(call, event): buffered HMAC-SHA256 hash-chained JSONL audit trail
 """
 
 from __future__ import annotations

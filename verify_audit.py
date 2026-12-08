@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Standalone CLI verifier for the tamper-evident SHA-256 audit log.
+"""Standalone CLI verifier for the keyed HMAC-SHA256 tamper-evident audit log.
 
 Usage:
     python verify_audit.py audit.jsonl
 
-Exits 0 and prints VALID plus risk, attack-chain, and latency summaries if the hash chain is intact.
+Requires SENTINEL_BROKER_TOKEN (or .sentinel/broker.token). Exits 0 if the keyed chain and head are intact.
 Exits 1 and prints the first tampered line number and reason if any tampering is detected.
 """
 
 from __future__ import annotations
 
 import hashlib
+import hmac
+import os
 import json
 import sys
 from collections import Counter
@@ -27,8 +29,31 @@ def canonical_payload(entry: dict[str, Any]) -> str:
     return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def compute_entry_hash(entry: dict[str, Any]) -> str:
-    return hashlib.sha256(canonical_payload(entry).encode("utf-8")).hexdigest()
+def _audit_key() -> bytes:
+    """Derive the same domain-separated MAC key used by the broker."""
+    token = os.environ.get("SENTINEL_BROKER_TOKEN")
+    if not token:
+        state_dir = Path(os.environ.get("SENTINEL_STATE_DIR", ".sentinel"))
+        token_path = state_dir / "broker.token"
+        if not token_path.is_file():
+            raise RuntimeError(
+                "verification requires SENTINEL_BROKER_TOKEN or the broker token file "
+                f"at {token_path}"
+            )
+        token = token_path.read_text(encoding="utf-8").strip()
+    if len(token) < 16:
+        raise RuntimeError("broker token is too short to derive an audit integrity key")
+    return hmac.new(token.encode("utf-8"), b"sentinel-audit-hmac-sha256-v1", hashlib.sha256).digest()
+
+
+def compute_entry_hash(entry: dict[str, Any], key: bytes | None = None) -> str:
+    return hmac.new(key or _audit_key(), canonical_payload(entry).encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _compute_head_mac(head: dict[str, Any], key: bytes) -> str:
+    body = {k: v for k, v in head.items() if k != "mac"}
+    payload = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hmac.new(key, payload.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def _percentile(ordered: list[float], pct: float) -> float:
@@ -91,6 +116,11 @@ def verify_log(log_path: Path) -> tuple[bool, str]:
     if not lines:
         return False, "audit log is empty"
 
+    try:
+        key = _audit_key()
+    except (OSError, RuntimeError) as exc:
+        return False, f"audit key unavailable: {exc}"
+
     expected_prev_hash = GENESIS_HASH
     last_seq = -1
     last_hash = GENESIS_HASH
@@ -110,6 +140,9 @@ def verify_log(log_path: Path) -> tuple[bool, str]:
         if missing:
             return False, f"line {line_no}: missing required field(s): {', '.join(missing)}"
 
+        if entry.get("integrity") != "hmac-sha256-v1":
+            return False, f"line {line_no}: unsupported or missing integrity scheme (expected hmac-sha256-v1)"
+
         if entry["decision"] not in VALID_DECISIONS:
             return False, f"line {line_no} (seq={entry['seq']}): invalid decision {entry['decision']!r}"
 
@@ -126,10 +159,10 @@ def verify_log(log_path: Path) -> tuple[bool, str]:
             )
             return False, msg
 
-        recomputed = compute_entry_hash(entry)
-        if entry["hash"] != recomputed:
+        recomputed = compute_entry_hash(entry, key)
+        if not hmac.compare_digest(str(entry["hash"]), recomputed):
             msg = (
-                f"line {line_no} (seq={expected_seq}): hash mismatch — record content was modified "
+                f"line {line_no} (seq={expected_seq}): HMAC mismatch — record content or integrity tag was modified "
                 f"(expected {recomputed[:12]}..., found {str(entry['hash'])[:12]}...)"
             )
             return False, msg
@@ -139,21 +172,29 @@ def verify_log(log_path: Path) -> tuple[bool, str]:
         last_hash = recomputed
         records.append(entry)
 
-    # Check anchored chain head sidecar if present (detects tail truncation)
+    # The authenticated head is mandatory: absence must never disable truncation detection.
     head_path = Path(f"{log_path}.head")
-    if head_path.exists():
-        try:
-            head = json.loads(head_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            return False, f"line {len(lines)}: unreadable anchored head file {head_path.name} ({exc})"
-        expected_head_seq = head.get("seq")
-        expected_head_hash = head.get("hash")
-        if last_seq != expected_head_seq or last_hash != expected_head_hash:
-            msg = (
-                f"line {len(lines)}: truncation or tail tampering detected "
-                f"(log ends at seq={last_seq}, anchored head expects seq={expected_head_seq})"
-            )
-            return False, msg
+    if not head_path.is_file():
+        return False, f"line {len(lines)}: authenticated head sidecar is missing"
+    try:
+        head = json.loads(head_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return False, f"line {len(lines)}: unreadable anchored head file {head_path.name} ({exc})"
+    if not isinstance(head, dict):
+        return False, f"line {len(lines)}: anchored head is not a JSON object"
+    expected_head_seq = head.get("seq")
+    expected_head_hash = head.get("hash")
+    expected_head_mac = _compute_head_mac(head, key)
+    if not hmac.compare_digest(str(head.get("mac", "")), expected_head_mac):
+        return False, f"line {len(lines)}: anchored head authentication failed"
+    if head.get("count") != len(lines):
+        return False, f"line {len(lines)}: anchored head count does not match the audit log"
+    if last_seq != expected_head_seq or last_hash != expected_head_hash:
+        msg = (
+            f"line {len(lines)}: truncation or tail tampering detected "
+            f"(log ends at seq={last_seq}, anchored head expects seq={expected_head_seq})"
+        )
+        return False, msg
 
     return True, _format_summary(records)
 
