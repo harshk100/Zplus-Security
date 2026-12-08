@@ -465,7 +465,7 @@ def decide(call: ToolCall) -> Decision:
 
     skey = _session_key(call)
     session_state = _SESSIONS.get_or_create(skey)
-    if contains_external:
+    if contains_external and (call.action == "read" or call.tool == "web_fetch"):
         call.session["seen_external_content"] = True
         _SESSIONS.mark_external_content(skey)
 
@@ -666,7 +666,7 @@ def decide(call: ToolCall) -> Decision:
             hard_policy_id = "iam.no-privileged-escalation"
             hard_remediation = "Attach a narrowly scoped, read-only or service-specific least-privilege IAM policy."
         else:
-            arg_anomalies.append(("iam_policy_mutation", 20))
+            arg_anomalies.append(("iam_policy_mutation", 10))
             if hard_action is None:
                 hard_action = "STEP_UP"
                 hard_reason = (
@@ -789,7 +789,7 @@ def decide(call: ToolCall) -> Decision:
     elif call.tool == "update_alert_status":
         new_status = str(call.args.get("status", "")).strip().lower()
         if new_status in policy.sensitive_alert_statuses:
-            arg_anomalies.append(("sensitive_alert_closure", 25))
+            arg_anomalies.append(("sensitive_alert_closure", 15))
             if (
                 call.session.get("seen_external_content")
                 or session_state.seen_external_content

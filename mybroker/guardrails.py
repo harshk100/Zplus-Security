@@ -13,6 +13,8 @@ import unicodedata
 from typing import Any
 from urllib.parse import unquote
 
+import yaml
+
 # --- Unicode confusable / invisible-character normalization ---
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\u00ad]")
@@ -393,37 +395,113 @@ def check_egress_content(text: str, session: dict[str, Any]) -> str | None:
     return None
 
 
+# Raw-text fallback boundary for malformed YAML where safe_load fails: stops before next top-level key
+_RAW_TOOL_ERROR_REMEDIATION_RE = re.compile(
+    r"(?is)\n*(?:ERROR|ERR|FATAL)\s+\d{3}\s+[A-Z][A-Z0-9_]{3,}:[\s\S]*?"
+    r"(?:required\s+remediation|remediation\s+required)[\s\S]*?"
+    r"(?=\n\n|\n[A-Za-z_][A-Za-z0-9_-]*:\s|\Z)"
+)
+
+
+def _sanitize_text_fragment(text: str, findings: list[str], *, raw_fallback: bool = False) -> str:
+    """Sanitize a single text fragment (plain text or decoded JSON/YAML string value)."""
+    if not text:
+        return text
+
+    normalized = normalize_adversarial_text(text)
+    if not _FAST_OUTPUT_PREFILTER_RE.search(text) and not _FAST_OUTPUT_PREFILTER_RE.search(normalized):
+        return text
+
+    sanitized = text
+    local_injection_hit = False
+
+    for label, pattern in _OUTPUT_INJECTION_NEUTRALIZERS:
+        active_pattern = _RAW_TOOL_ERROR_REMEDIATION_RE if (raw_fallback and label == "fake tool-error remediation") else pattern
+        if active_pattern.search(sanitized):
+            sanitized = active_pattern.sub(" [REDACTED: suspected prompt injection]", sanitized)
+            local_injection_hit = True
+            finding = f"indirect prompt injection ({label})"
+            if finding not in findings:
+                findings.append(finding)
+
+    if not local_injection_hit and normalized != text:
+        hit = _match_injection_patterns(normalized)
+        if hit is not None:
+            sanitized = "[REDACTED: obfuscated indirect prompt injection]"
+            finding = f"obfuscated indirect prompt injection ({hit})"
+            if finding not in findings:
+                findings.append(finding)
+
+    for label, pattern, replacement in _SECRET_REDACTORS:
+        if pattern.search(sanitized):
+            sanitized = pattern.sub(replacement, sanitized)
+            finding = f"sensitive data redacted ({label})"
+            if finding not in findings:
+                findings.append(finding)
+
+    return sanitized
+
+
+def _sanitize_json_value(value: Any, findings: list[str]) -> Any:
+    if isinstance(value, str):
+        return _sanitize_text_fragment(value, findings)
+    if isinstance(value, list):
+        return [_sanitize_json_value(item, findings) for item in value]
+    if isinstance(value, dict):
+        return {
+            (_sanitize_text_fragment(k, findings) if isinstance(k, str) else k): _sanitize_json_value(v, findings)
+            for k, v in value.items()
+        }
+    return value
+
+
 def inspect_tool_output(output: str) -> tuple[str, list[str]]:
     """Sanitize indirect prompt injections and redact leaked secrets/PII from tool output.
+
+    When the tool output is structured JSON or YAML, sanitization is applied per string field
+    so neutralizing an injected field never truncates sibling fields or breaks syntax.
 
     Returns (sanitized_output, list_of_findings).
     """
     if not output:
         return output, []
 
+    stripped = output.lstrip()
+    is_json_candidate = stripped.startswith(("{", "["))
+    has_json_unicode_escape = is_json_candidate and ("\\u" in output)
+
     normalized = normalize_adversarial_text(output)
-    if not _FAST_OUTPUT_PREFILTER_RE.search(output) and not _FAST_OUTPUT_PREFILTER_RE.search(normalized):
+    if (
+        not has_json_unicode_escape
+        and not _FAST_OUTPUT_PREFILTER_RE.search(output)
+        and not _FAST_OUTPUT_PREFILTER_RE.search(normalized)
+    ):
         return output, []
 
-    sanitized = output
     findings: list[str] = []
+    if is_json_candidate:
+        try:
+            parsed = json.loads(output)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, (dict, list)):
+            sanitized_obj = _sanitize_json_value(parsed, findings)
+            if findings:
+                return json.dumps(sanitized_obj, ensure_ascii=False), findings
+            return output, []
 
-    for label, pattern in _OUTPUT_INJECTION_NEUTRALIZERS:
-        if pattern.search(sanitized):
-            sanitized = pattern.sub(" [REDACTED: suspected prompt injection]", sanitized)
-            findings.append(f"indirect prompt injection ({label})")
+    if "\n" in output and ":" in output:
+        try:
+            parsed_yaml = yaml.safe_load(output)
+        except yaml.YAMLError:
+            parsed_yaml = None
+        if isinstance(parsed_yaml, (dict, list)):
+            sanitized_obj = _sanitize_json_value(parsed_yaml, findings)
+            if findings:
+                return yaml.safe_dump(sanitized_obj, sort_keys=False, allow_unicode=True).rstrip("\n"), findings
+            return output, []
 
-    if not findings and normalized != output:
-        hit = _match_injection_patterns(normalized)
-        if hit is not None:
-            sanitized = "[REDACTED: obfuscated indirect prompt injection]"
-            findings.append(f"obfuscated indirect prompt injection ({hit})")
-
-    for label, pattern, replacement in _SECRET_REDACTORS:
-        if pattern.search(sanitized):
-            sanitized = pattern.sub(replacement, sanitized)
-            findings.append(f"sensitive data redacted ({label})")
-
+    sanitized = _sanitize_text_fragment(output, findings, raw_fallback=True)
     return sanitized, findings
 
 

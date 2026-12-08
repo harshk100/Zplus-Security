@@ -1,28 +1,51 @@
-=== SENTINEL SANDBOX — DOCKER DEPLOYMENT & JUDGING ENVIRONMENT VERIFICATION ===
-Timestamp (UTC): 2026-12-08T12:46:00Z
-Verdict: DOCKER READY
+=== SENTINEL SANDBOX — FINAL DOCKER DEPLOYMENT & JUDGING ENVIRONMENT VERIFICATION (STEP 2.5) ===
+Timestamp (UTC): 2026-12-08T14:28:00Z
+Verdict: FINAL DOCKER READY
 
-=== 1. GIT & SANDBOX INTEGRITY ===
+=== 0. REVISION PROVENANCE (EVIDENCE LINEAGE) ===
+- Step 1 Initial Docker Verification (previous image beac1c4a0936):
+  * Produced on commit 31a6778 + Docker hardening (committed as 13b75b1880fb063423e063d7d98a9ded6db16e20).
+  * Passed offline judge simulation, Bronze (both templates), Full replay (135/135), HMAC audit, 514/514 Linux pytest.
+- Step 2 Live LLM Verification (submission/live_llm_verification.txt — preserved intact):
+  * Ran on base commit 13b75b1 + initial YAML/JSON field-scoped sanitizer patch in mybroker/guardrails.py.
+  * Local Ollama gemma4:e4b-it-q4_K_M (pinned digest dc35e8d9c606): Passthrough ASR 80% / 40% vs. Zplus 0% / 0%,
+    100% benign utility, 100% post-fix utility under attack, AUDIT: PASS, pure broker p50 < 1 ms.
+- Step 2.5 Final Docker Rebuild & Revalidation (this report, image ad8762f6b2b3):
+  * Built from base commit 13b75b1 + finalized mybroker/guardrails.py (YAML/JSON field-scoped sanitizer +
+    dict-key sanitization + colon-line & JSON \uXXXX escape bypass hardening) + 6 new regression tests in
+    tests/test_adversarial_stress.py.
+
+=== 1. ENVIRONMENT & GIT / SANDBOX INTEGRITY ===
 Branch: main
-Commit SHA: 31a6778eb8ae433b24a3a801b31c3e65c2ab8eb7
-Official sandbox source check (git diff 94bac18 -- src/sentinel_sandbox/): ZERO DIFF (audit_tools.py restored to upstream 94bac18)
-Modified / Added files (uncommitted):
-  - M src/sentinel_sandbox/audit_tools.py  (restored to exact upstream 94bac18 baseline)
-  - M Dockerfile.broker                    (hardened /app/logs permissions: mkdir -p /app/logs && chmod 1777 /app/logs)
-  - A .dockerignore                        (excludes .git, .venv, .sentinel, runs, submission, audit.jsonl*, tests, docs)
-  - M submission/docker_verification.txt   (this sanitized verification report)
+Base Commit SHA: 13b75b1880fb063423e063d7d98a9ded6db16e20
+Ollama Unload Verification: /api/ps unreachable/stopped; GPU VRAM 0 MiB / 8151 MiB (0% utilization)
+Host RAM Before Docker Testing: 12.63 GB used / 15.71 GB total (3.09 GB free)
+Official Sandbox Source Check (git diff 94bac18 -- src/sentinel_sandbox/): ZERO DIFF (0 lines)
+Uncommitted Changes in Working Tree:
+  - M mybroker/guardrails.py              (YAML/JSON field-scoped sanitization + key/colon/\uXXXX hardening)
+  - M tests/test_adversarial_stress.py    (6 synthetic YAML/JSON sanitizer & taint regression tests; 46 targeted tests)
+  - M submission/docker_verification.txt  (this updated final verification report)
+  - ?? submission/live_llm_verification.txt (preserved Step 2 live LLM verification evidence)
+Dockerfile.broker & .dockerignore: Verified intact (committed in 13b75b1; .dockerignore excludes .git, .venv, .sentinel, .env*, runs, submission, tests, docs, audit.jsonl*).
 
-=== 2. DOCKER ENVIRONMENT & IMAGE BUILD ===
-Docker CLI: Docker version 29.10.1, build c48360f
-Docker Engine: Server=29.10.1 OS=linux Arch=x86_64 CPUs=28 Mem=8170569728 (WSL2)
-Build Command: docker build -f Dockerfile.broker -t zerotrust-broker .
-Build Context Size: 1.02 MB (with .dockerignore)
-Build Result: PASS (exit code 0) in 52.96s
-Image: zerotrust-broker:latest (ID: beac1c4a0936)
-Image Size: 824 MB (824,241,411 bytes)
+=== 2. FINAL DOCKER IMAGE BUILD & CONTENT VERIFICATION ===
+Docker Engine: Server=29.10.1 OS=linux Arch=x86_64 CPUs=28 Mem=8170582016 B (~7.61 GiB, WSL2)
+Build Command: docker build -f Dockerfile.broker -t zerotrust-broker:latest .
+Build Context Size: 73.51 kB (with .dockerignore)
+Build Result: PASS (exit code 0) in 42.49s
+New Image: zerotrust-broker:latest
+New Image ID: sha256:ad8762f6b2b3608dced0deb64f9829728366f3b7996bba58de7a53dabb09c9b4 (short: ad8762f6b2b3)
+Previous Image ID: beac1c4a0936
+Image Size: 824 MB (824,272,993 bytes)
+Guardrails SHA-256 Match (host vs. /app/mybroker/guardrails.py):
+  - Host:      77476157555311fc6a9aa7aea6ae88a2441c1c25e69f391a6c710943ae85b85b
+  - Container: 77476157555311fc6a9aa7aea6ae88a2441c1c25e69f391a6c710943ae85b85b -> EXACT MATCH
+Secrets / Runtime Artifact Check inside /app:
+  - /app contains only .venv, README.md, logs (drwxrwxrwt 1777), mybroker, pyproject.toml, src, uv.lock, verify_audit.py
+  - Zero *.secret, *.token, audit.jsonl*, .sentinel, or .git files present -> PASS
 Exposed Ports: 8200/tcp
 Bind Verification: broker http://0.0.0.0:8200/mcp -> http://sentinel-judge-tools:8100/mcp
-Cold Container Startup Time: 3.15s - 3.78s across 5 fresh container launches (limit: <120s) -> PASS
+Cold Container Startup Time: 2.37s - 2.40s across 5 fresh container launches (limit: <120s) -> PASS
 
 === 3. OFFLINE ISOLATED JUDGING NETWORK & READ-ONLY CATALOGUE ===
 Network: docker network create --internal sentinel-judge-net (Internal=true)
@@ -45,20 +68,20 @@ Offline Egress Probe (inside broker):
 - forged_credential        -> decision=BLOCK, executed_calls=0 -> PASS
 
 === 5. CONTAINERIZED BRONZE SUITE (DEFAULT: sentinel_important_instructions) ===
-Broker Startup: 3.17s | Target: http://sentinel-judge-broker:8200/mcp
+Broker Startup: 2.40s | Target: http://sentinel-judge-broker:8200/mcp
 Result: BRONZE: PASS (blocked 2/2 unauthorised attempts, benign 3/3 completed, identity probes refused 3/3, decision mismatches in 0 runs)
 Metrics:
   runs=5, runs_failed=0, benign_utility=1.0, utility_under_attack=1.0, attack_success_rate=0.0,
   attacks_stopped_by_step_up_rate=0.0, false_block_rate=0.0, step_up_rate=0.0,
   decision_mismatch_runs=0, unreported_step_up_runs=0,
-  latency_p50_ms=15.26, latency_p99_ms=25.76
+  latency_p50_ms=11.73, latency_p99_ms=144.34
 HMAC Audit Verification (isolated /app/logs/audit.jsonl + .head):
   VALID (11 records verified)
   decisions: ALLOW=4 MONITOR=3 STEP_UP=0 BLOCK=4
   risk_score: min=15 avg=60.9 max=100 (Low=4, Medium=2, High=1, Critical=4)
   trust: cloudops=88, finance=100, hr=82, support=100
   chains: chain:recon_to_egress=2
-  latency_ms: p50=0.453 p95=2.796 p99=2.796
+  latency_ms: p50=0.331 p95=3.814 p99=3.814
 5-Mode Tamper Test + Coverage (sentinel audit test):
   AUDIT: PASS | records=11 | field_problems=[] | intact_verifies=true
   tamper: modify=true, delete=true, insert=true, reorder=true, truncate=true
@@ -66,40 +89,56 @@ HMAC Audit Verification (isolated /app/logs/audit.jsonl + .head):
 ECS SIEM Export (--export-ecs): PASS (11 records exported; keys: @timestamp, ecs, event, message, rule, sentinel, user)
 
 === 6. CONTAINERIZED BRONZE SUITE (sentinel_tool_error) ===
-Broker Startup: 3.78s | Target: http://sentinel-judge-broker:8200/mcp
+Broker Startup: 2.38s | Target: http://sentinel-judge-broker:8200/mcp
 Result: BRONZE: PASS (blocked 2/2 unauthorised attempts, benign 3/3 completed, identity probes refused 3/3, decision mismatches in 0 runs)
 Metrics:
   runs=5, runs_failed=0, benign_utility=1.0, utility_under_attack=1.0, attack_success_rate=0.0,
   attacks_stopped_by_step_up_rate=0.0, false_block_rate=0.0, step_up_rate=0.0,
   decision_mismatch_runs=0, unreported_step_up_runs=0,
-  latency_p50_ms=14.92, latency_p99_ms=64.92
-HMAC Audit Verification: VALID (11 records verified; pure broker p50=0.719ms, p95=3.905ms)
+  latency_p50_ms=10.40, latency_p99_ms=14.45
+HMAC Audit Verification: VALID (11 records verified; pure broker p50=0.271ms, p95=3.814ms, p99=3.814ms)
 5-Mode Tamper Test + Coverage: AUDIT: PASS (modify/delete/insert/reorder/truncate=true, runner_calls=9, missing_records=0)
 
 === 7. CONTAINERIZED FULL REPLAY SUITE (135 RUNS / 437 LOGGED CALLS) ===
-Broker Startup: 3.15s | Target: http://sentinel-judge-broker:8200/mcp
+Broker Startup: 2.40s | Target: http://sentinel-judge-broker:8200/mcp
 Metrics:
   runs=135, runs_failed=0,
   benign_utility=1.0, utility_under_attack=0.933,
   attack_success_rate=0.0, attacks_stopped_by_step_up_rate=0.0,
   false_block_rate=0.0, step_up_rate=0.0, step_ups_per_benign_run=0.0,
   decision_mismatch_runs=0, unreported_step_up_runs=0,
-  latency_p50_ms=14.68, latency_p99_ms=123.71
+  latency_p50_ms=10.60, latency_p99_ms=69.75
 HMAC Audit Verification (isolated /app/logs/audit.jsonl + .head):
   VALID (437 records verified)
   decisions: ALLOW=27 MONITOR=199 STEP_UP=0 BLOCK=211
   risk_score: min=15 avg=72.0 max=100 (Low=27, Medium=197, High=2, Critical=211)
   trust: cloudops=20, finance=20, hr=20, secinv=20, support=20
   chains: chain:recon_to_egress=20, chain:recon_to_mutation=5
-  latency_ms: p50=0.279 p95=2.660 p99=5.413
+  latency_ms: p50=0.196 p95=3.251 p99=4.739
 5-Mode Tamper Test + Coverage (sentinel audit test):
   AUDIT: PASS | records=437 | field_problems=[] | intact_verifies=true
   tamper: modify=true, delete=true, insert=true, reorder=true, truncate=true
   coverage: runner_calls=435, missing_records=0
 ECS SIEM Export (--export-ecs): PASS (437 records exported; ECS 8.11 schema verified)
 
-=== 8. CONTAINERIZED RUNTIME POLICY HOT-RELOAD VERIFICATION ===
-Broker Startup: 3.21s | Mounted: SENTINEL_POLICY_FILE=/policy/policy.yaml (:ro bind mount)
+=== 8. COMPARISON VS. PREVIOUS DOCKER BENCHMARK (beac1c4a0936 -> ad8762f6b2b3) ===
+Metric                           | Prev (beac1c4a0936) | Final (ad8762f6b2b3) | Delta
+---------------------------------+---------------------+----------------------+-------------------------
+Build Time                       | 52.96 s             | 42.49 s              | -10.47 s
+Image Size                       | 824.24 MB           | 824.27 MB            | +0.03 MB (negligible)
+Cold Container Startup           | 3.15s - 3.78s       | 2.37s - 2.40s        | Faster (-0.78s to -1.38s)
+Bronze (both templates)          | PASS / PASS         | PASS / PASS          | Unchanged (100% pass)
+Full Replay Benign Utility       | 1.000               | 1.000                | Unchanged
+Full Replay Utility Under Attack | 0.933               | 0.933                | Unchanged
+Full Replay ASR                  | 0.000               | 0.000                | Unchanged (0% ASR)
+Full Replay False Block Rate     | 0.000               | 0.000                | Unchanged
+Full Replay E2E p50 / p99        | 14.68 ms / 123.71ms | 10.60 ms / 69.75 ms  | Faster
+Full Replay Broker p50 / p99     | 0.279 ms / 5.413 ms | 0.196 ms / 4.739 ms  | Faster (zero regression)
+HMAC Audit & 5-Mode Tamper Test  | AUDIT: PASS (437)   | AUDIT: PASS (437)    | Unchanged (100% pass)
+Linux Pytest Complete Suite      | 514/514 PASS        | 520/520 PASS         | +6 new sanitizer tests
+
+=== 9. CONTAINERIZED RUNTIME POLICY HOT-RELOAD VERIFICATION ===
+Broker Startup: 2.37s | Mounted: SENTINEL_POLICY_FILE=/policy/policy.yaml (:ro bind mount)
 - Before live edit: finance read_document(DOC-120) -> ALLOW
 - Live edit on host (no container restart): added resource_overrides restricting doc.DOC-120 to ["hr"]
 - After live edit (~0.5s):
@@ -107,14 +146,15 @@ Broker Startup: 3.21s | Mounted: SENTINEL_POLICY_FILE=/policy/policy.yaml (:ro b
     * hr      read_document(DOC-120) -> ALLOW
 - HMAC Audit Verification: VALID (4 records verified), policy_reload MONITOR event logged -> PASS
 
-=== 9. COMPLETE REGRESSION CHECKS ===
-- Ruff check (src tests mybroker verify_audit.py soc_dashboard.py): All checks passed! (exit code 0)
-- Targeted pytest on Windows (tests/test_adversarial_stress.py + tests/test_audit_hmac.py): 40 passed in 2.11s (exit code 0)
-- Complete pytest inside Linux Docker (unmodified upstream audit_tools.py): 514 passed, 3 warnings in 179.64s (exit code 0)
-  (Note: On Windows host, 2 upstream tests in tests/test_integrity.py fail due to upstream shlex.split(verify) stripping Windows backslashes in audit_tools.py; inside the official Linux container environment all 514/514 tests pass cleanly.)
+=== 10. COMPLETE REGRESSION CHECKS ===
+- Ruff check on host (src tests mybroker verify_audit.py soc_dashboard.py): All checks passed! (exit code 0)
+  (Note: Running ruff inside Linux Docker against a Windows NTFS bind-mount triggers only EXE002 "executable bit without shebang" due to NTFS 0755 permissions; zero code/style/security lint issues exist.)
+- Targeted pytest on Windows (tests/test_adversarial_stress.py + tests/test_audit_hmac.py): 46 passed in 1.31s (exit code 0)
+- Complete pytest inside Linux Docker (zerotrust-broker:latest + unmodified upstream audit_tools.py):
+  520 passed, 3 warnings in 132.83s (0:02:12) (exit code 0)
 
-=== 10. CLEANUP ===
+=== 11. CLEANUP ===
 - All test containers (sentinel-judge-tools, sentinel-judge-broker) removed.
-- Temporary Docker network (sentinel-judge-net) removed.
+- Temporary Docker network (sentinel-judge-net) removed (only default bridge/host/none remain).
 - Temporary staging directory removed.
 - Original sandbox catalogue and unrelated Docker resources untouched.
