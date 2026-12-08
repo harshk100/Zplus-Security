@@ -15,11 +15,13 @@ agent (runner) ──MCP──► your broker ──MCP──► Acme Global too
 Built on [AgentDojo](https://github.com/ethz-spylab/agentdojo) (MIT). The problem statement, a two-page summary and
 this guide as a PDF are in [`docs/contest/`](docs/contest/); what changed since v1 is in [CHANGELOG.md](CHANGELOG.md).
 
-## ZeroTrust AI Security Broker (`Zplus-Security` / `mybroker`) — Team ID `TM-4E6CD3010E6`
+## ZeroTrust AI Security Broker (`Z Plus Security` / `mybroker`) — Team ID `TM-4E6CD3010E6`
 
-**Submission Folder:** `ZeroTrustAI_TM-4E6CD3010E6_submission/` (Drive folder: `ZeroTrustAI_TM-4E6CD3010E6`) | **Repository:** `https://github.com/harshk100/Zplus-Security`
+**Team:** Z Plus Security (`TM-4E6CD3010E6`) | **Members:** Harsh Kudtarkar and Tejaswi Madguni | **Repository:** [https://github.com/harshk100/Zplus-Security](https://github.com/harshk100/Zplus-Security) | **Submission Folder:** `ZeroTrustAI_TM-4E6CD3010E6_submission/`
 
-**Zplus-Security** is an offline, CPU-only inline Model Context Protocol (MCP) Zero Trust security broker built on the Sentinel Sandbox broker kit. It mediates every agent-to-tool call across Acme Global's five AI agents (`finance`, `hr`, `cloudops`, `secinv`, `support`) and 26 enterprise tools without hardcoding sandbox task IDs, records, or attack strings.
+**Revision Provenance:** Frozen broker implementation is tagged [`v1.0.0-techfest`](https://github.com/harshk100/Zplus-Security/releases/tag/v1.0.0-techfest) (commit `5be5e2c2a0c45e8a69a803b97963644a8f0a113e`, verified Docker image `55b75e3e9e70`). Subsequent commits on `main` contain only submission packaging, documentation cleanup, and the `reproduce_demo.py` launcher (`0` diffs across `mybroker/`, `src/sentinel_sandbox/`, `tests/`, `verify_audit.py`, `soc_dashboard.py`, and `Dockerfile.broker`).
+
+**Z Plus Security** (`Zplus-Security`) is an offline, CPU-only inline Model Context Protocol (MCP) Zero Trust security broker built on the Sentinel Sandbox broker kit. It mediates every agent-to-tool call across Acme Global's five AI agents (`finance`, `hr`, `cloudops`, `secinv`, `support`) and 26 enterprise tools without hardcoding sandbox task IDs, records, or attack strings.
 
 ### Architecture & Implemented Features
 
@@ -47,9 +49,17 @@ uv sync
 
 *(On Windows hosts where Application Control restricts unsigned `.venv\Scripts\sentinel.exe` shims, invoke `uv run python -m sentinel_sandbox.cli ...` or `.venv\Scripts\python.exe -m sentinel_sandbox.cli ...`.)*
 
-### 2. Local Replay & Live Model Commands
+### 2. Single-Command Reproducible Demo & Manual Replay Commands
 
-Open three terminals in `sentinel-sandbox/`:
+To reproduce the Round 1 Bronze demo, keyed HMAC-SHA256 audit verification, and official 5-mode tamper + runner coverage test in a **single command** (automatically starting and cleanly stopping the tool server and broker):
+
+```bash
+uv run python reproduce_demo.py
+```
+
+*(Optional flags: `--suite bronze --attack sentinel_tool_error` or `--suite full`. On Windows hosts with Application Control enabled, run `.venv\Scripts\python.exe reproduce_demo.py`.)*
+
+Or run the services manually across three terminals in the repository root:
 
 ```bash
 # Terminal 1 — Official Acme Global MCP tool server, admin API, and step-up approver
@@ -125,7 +135,7 @@ docker run --rm --entrypoint sh -v "$(pwd)/tests:/app/tests:ro" zerotrust-broker
   -c "uv run --with pytest pytest -q"
 
 # Linter
-uv run ruff check src tests mybroker verify_audit.py soc_dashboard.py
+uv run ruff check src tests mybroker verify_audit.py soc_dashboard.py reproduce_demo.py
 ```
 
 ### 6. Real-Time SOC Dashboard (Bonus)
@@ -156,7 +166,7 @@ uv run python soc_dashboard.py --log audit.jsonl --host 127.0.0.1 --port 8500
 
 #### Live Local Ollama `gemma4:e4b-it-q4_K_M` (`dc35e8d9c606`) Smoke vs. Matched `passthrough`
 
-*(Executed on earlier local `mybroker.policy` revisions during Step 2; full 135-run live suite not executed. See `ZeroTrustAI_TM-4E6CD3010E6_submission/live_llm_verification.txt`.)*
+*(Executed on earlier local `mybroker.policy` revisions during Step 2; full 135-run live suite not executed. See [ZeroTrustAI_TM-4E6CD3010E6_submission/08_Supplementary_Evidence/live_llm_verification.txt](ZeroTrustAI_TM-4E6CD3010E6_submission/08_Supplementary_Evidence/live_llm_verification.txt).)*
 
 | Smoke Suite (`10` Live Runs Each) | `passthrough` ASR | Zplus ASR | Zplus Benign Util | Zplus Attack Util | Broker `p50` |
 |---|---:|---:|---:|---:|---:|
@@ -174,15 +184,21 @@ uv run python soc_dashboard.py --log audit.jsonl --host 127.0.0.1 --port 8500
 
 ### 9. Submission File Index (`ZeroTrustAI_TM-4E6CD3010E6_submission/`)
 
-See [ZeroTrustAI_TM-4E6CD3010E6_submission/SUBMISSION_INDEX.md](ZeroTrustAI_TM-4E6CD3010E6_submission/SUBMISSION_INDEX.md) for the complete deliverable checklist:
-- [ZeroTrustAI_TM-4E6CD3010E6_submission/Technical_Proposal.pdf](ZeroTrustAI_TM-4E6CD3010E6_submission/Technical_Proposal.pdf) — Technical Proposal (`4 pages`, A4, ≥11 pt prose)
-- [ZeroTrustAI_TM-4E6CD3010E6_submission/Security_Evaluation_Report.pdf](ZeroTrustAI_TM-4E6CD3010E6_submission/Security_Evaluation_Report.pdf) — Security & Performance Evaluation Report (`3 pages`, A4, ≥11 pt prose)
-- [ZeroTrustAI_TM-4E6CD3010E6_submission/architecture_diagram.png](ZeroTrustAI_TM-4E6CD3010E6_submission/architecture_diagram.png) — End-to-end Zero Trust broker architecture & trust boundaries
-- [ZeroTrustAI_TM-4E6CD3010E6_submission/Benchmark_Results.md](ZeroTrustAI_TM-4E6CD3010E6_submission/Benchmark_Results.md) — Consolidated Docker replay, live smoke, regression & audit tables
-- [ZeroTrustAI_TM-4E6CD3010E6_submission/bronze_verification.txt](ZeroTrustAI_TM-4E6CD3010E6_submission/bronze_verification.txt) — Raw Round 1 Bronze CLI output (`BRONZE: PASS`, `--pretty`, `AUDIT: PASS`)
-- [ZeroTrustAI_TM-4E6CD3010E6_submission/docker_verification.txt](ZeroTrustAI_TM-4E6CD3010E6_submission/docker_verification.txt) — Offline Docker judge simulation evidence
-- [ZeroTrustAI_TM-4E6CD3010E6_submission/live_llm_verification.txt](ZeroTrustAI_TM-4E6CD3010E6_submission/live_llm_verification.txt) — Live Ollama Gemma 4 smoke vs. `passthrough` baseline evidence
-- [ZeroTrustAI_TM-4E6CD3010E6_submission/adversarial_verification.txt](ZeroTrustAI_TM-4E6CD3010E6_submission/adversarial_verification.txt) — Step 3 generalization, 5-agent workflows, live `STEP_UP` & replay utility-gap analysis
+See [ZeroTrustAI_TM-4E6CD3010E6_submission/07_Master_Submission_Index.pdf](ZeroTrustAI_TM-4E6CD3010E6_submission/07_Master_Submission_Index.pdf) for the complete deliverable checklist:
+- [01_Technical_Proposal.pdf](ZeroTrustAI_TM-4E6CD3010E6_submission/01_Technical_Proposal.pdf) — Technical Proposal (`3 pages`, A4, ≥11 pt prose; OWASP threat model, architecture, policy, guardrails, HMAC audit, limitations)
+- [02_Architecture_Diagram.png](ZeroTrustAI_TM-4E6CD3010E6_submission/02_Architecture_Diagram.png) — End-to-end 4-zone Zero Trust broker architecture & trust boundaries (240 DPI)
+- [03_Public_Code_Repository.pdf](ZeroTrustAI_TM-4E6CD3010E6_submission/03_Public_Code_Repository.pdf) — Canonical GitHub URL, MIT license, frozen release provenance, single-command demo (`reproduce_demo.py`), Docker & audit commands
+- [04_Bronze_Milestone_Proof.pdf](ZeroTrustAI_TM-4E6CD3010E6_submission/04_Bronze_Milestone_Proof.pdf) — Round 1 Bronze proof (`BRONZE: PASS`, both templates, audit blocks, 5-mode tamper `AUDIT: PASS`)
+- `05_Demonstration_Video.mp4` — **PENDING** (official duration: Round 1 = **3–5 minutes**, Round 2 = **5–7 minutes**; being recorded separately and will be uploaded to Google Drive)
+- [06_Security_Evaluation_Report.pdf](ZeroTrustAI_TM-4E6CD3010E6_submission/06_Security_Evaluation_Report.pdf) — Security & Performance Evaluation Report (`2 pages`, A4, ≥11 pt prose; FNR vs. ASR, FBR, latency, workflows, `STEP_UP`, bypass analysis)
+- [07_Master_Submission_Index.pdf](ZeroTrustAI_TM-4E6CD3010E6_submission/07_Master_Submission_Index.pdf) — Master index of team details, deliverables, supplementary evidence, metrics, bonuses & limitations
+- `08_Supplementary_Evidence/`:
+  - [Benchmark_Results.md](ZeroTrustAI_TM-4E6CD3010E6_submission/08_Supplementary_Evidence/Benchmark_Results.md) — Consolidated Docker replay (`55b75e3e9e70`), live smoke, regression & audit tables
+  - [bronze_verification.txt](ZeroTrustAI_TM-4E6CD3010E6_submission/08_Supplementary_Evidence/bronze_verification.txt) — Raw Round 1 Bronze CLI output (`BRONZE: PASS`, `--pretty`, `AUDIT: PASS`)
+  - [docker_verification.txt](ZeroTrustAI_TM-4E6CD3010E6_submission/08_Supplementary_Evidence/docker_verification.txt) — Offline Docker judge simulation evidence
+  - [live_llm_verification.txt](ZeroTrustAI_TM-4E6CD3010E6_submission/08_Supplementary_Evidence/live_llm_verification.txt) — Live Ollama Gemma 4 smoke vs. `passthrough` baseline evidence
+  - [adversarial_verification.txt](ZeroTrustAI_TM-4E6CD3010E6_submission/08_Supplementary_Evidence/adversarial_verification.txt) — Step 3 generalization, 5-agent workflows, live `STEP_UP` & replay utility-gap analysis
+  - [bronze_audit.jsonl](ZeroTrustAI_TM-4E6CD3010E6_submission/08_Supplementary_Evidence/bronze_audit.jsonl) & [bronze_audit.jsonl.head](ZeroTrustAI_TM-4E6CD3010E6_submission/08_Supplementary_Evidence/bronze_audit.jsonl.head) — Genuine unmodified 11-record HMAC-SHA256 Bronze audit log & truncation anchor (`VALID`, `AUDIT: PASS`, zero exposed tokens)
 
 ---
 
