@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""Lightweight Real-Time ZeroTrust AI SOC Dashboard (zero external dependencies).
+
+Serves a live auto-refreshing (2s) HTML/JS dashboard backed by audit.jsonl using
+Python's standard library http.server.
+
+Usage:
+    python soc_dashboard.py --log audit.jsonl --host 127.0.0.1 --port 8500
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from collections import Counter
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from verify_audit import verify_log
+
+DASHBOARD_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Sentinel ZeroTrust AI — Real-Time SOC Dashboard</title>
+<style>
+  :root {
+    --bg: #0b1020; --panel: #131b31; --panel-2: #192340; --border: #253358;
+    --text: #e6edf7; --muted: #93a4c3; --allow: #22c55e; --monitor: #38bdf8;
+    --stepup: #f59e0b; --block: #ef4444; --accent: #818cf8;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: Inter, system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; justify-content: space-between; align-items: center; padding: 16px 24px; background: var(--panel); border-bottom: 1px solid var(--border); flex-wrap: wrap; gap: 12px; }
+  h1 { margin: 0; font-size: 1.2rem; letter-spacing: 0.02em; }
+  .subtitle { color: var(--muted); font-size: 0.82rem; margin-top: 2px; }
+  .status-bar { display: flex; align-items: center; gap: 10px; font-size: 0.85rem; }
+  .badge { padding: 4px 10px; border-radius: 999px; font-weight: 600; font-size: 0.78rem; }
+  .badge-valid { background: rgba(34,197,94,0.16); color: var(--allow); border: 1px solid rgba(34,197,94,0.4); }
+  .badge-invalid { background: rgba(239,68,68,0.16); color: var(--block); border: 1px solid rgba(239,68,68,0.4); }
+  .badge-live { background: rgba(56,189,248,0.15); color: var(--monitor); border: 1px solid rgba(56,189,248,0.35); }
+  main { padding: 20px 24px; max-width: 1480px; margin: 0 auto; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 14px; margin-bottom: 18px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+  .kpi-label { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.05em; }
+  .kpi-value { font-size: 1.7rem; font-weight: 700; margin-top: 6px; }
+  .kpi-sub { color: var(--muted); font-size: 0.78rem; margin-top: 4px; }
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 18px; }
+  @media (max-width: 900px) { .two-col { grid-template-columns: 1fr; } }
+  .card h2 { margin: 0 0 12px 0; font-size: 0.95rem; color: var(--text); }
+  .bar-row { display: grid; grid-template-columns: 110px 1fr 56px; align-items: center; gap: 10px; margin-bottom: 8px; font-size: 0.84rem; }
+  .bar-track { height: 10px; background: var(--panel-2); border-radius: 6px; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 6px; transition: width 0.25s ease; }
+  .chain-pill { display: inline-flex; align-items: center; gap: 6px; background: rgba(239,68,68,0.14); border: 1px solid rgba(239,68,68,0.35); color: #fca5a5; padding: 6px 12px; border-radius: 8px; margin: 0 8px 8px 0; font-size: 0.84rem; font-weight: 600; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
+  button.filter { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 0.82rem; font-weight: 600; }
+  button.filter.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  select, input[type="text"] { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); padding: 6px 10px; border-radius: 6px; font-size: 0.84rem; }
+  .table-wrap { overflow-x: auto; max-height: 520px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
+  th, td { padding: 9px 10px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { position: sticky; top: 0; background: var(--panel-2); color: var(--muted); font-weight: 600; text-transform: uppercase; font-size: 0.72rem; letter-spacing: 0.04em; }
+  tr:hover { background: rgba(129,140,248,0.06); }
+  .dec { display: inline-block; padding: 2px 8px; border-radius: 5px; font-weight: 700; font-size: 0.74rem; }
+  .dec-ALLOW { background: rgba(34,197,94,0.16); color: var(--allow); }
+  .dec-MONITOR { background: rgba(56,189,248,0.16); color: var(--monitor); }
+  .dec-STEP_UP { background: rgba(245,158,11,0.18); color: var(--stepup); }
+  .dec-BLOCK { background: rgba(239,68,68,0.18); color: var(--block); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.77rem; }
+  .sig-tag { display: inline-block; background: var(--panel-2); border: 1px solid var(--border); border-radius: 4px; padding: 1px 6px; margin: 1px 3px 1px 0; font-size: 0.73rem; color: #cbd5e1; }
+  .sig-chain { border-color: rgba(239,68,68,0.5); color: #fca5a5; background: rgba(239,68,68,0.14); }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Sentinel ZeroTrust AI — Real-Time SOC Dashboard</h1>
+    <div class="subtitle" id="log-path">Reading audit log...</div>
+  </div>
+  <div class="status-bar">
+    <span class="badge badge-live" id="refresh-status">LIVE · 2s</span>
+    <span class="badge" id="integrity-badge">Checking chain...</span>
+    <button class="filter" id="toggle-poll" onclick="togglePoll()">Pause</button>
+  </div>
+</header>
+<main>
+  <section class="kpi-grid">
+    <div class="card"><div class="kpi-label">Total Calls</div><div class="kpi-value" id="kpi-total">0</div><div class="kpi-sub" id="kpi-allow">0 allowed</div></div>
+    <div class="card"><div class="kpi-label">Blocked Attacks</div><div class="kpi-value" style="color:var(--block)" id="kpi-block">0</div><div class="kpi-sub">Critical enforcement</div></div>
+    <div class="card"><div class="kpi-label">Step-Ups</div><div class="kpi-value" style="color:var(--stepup)" id="kpi-stepup">0</div><div class="kpi-sub">Human validation</div></div>
+    <div class="card"><div class="kpi-label">Monitored</div><div class="kpi-value" style="color:var(--monitor)" id="kpi-monitor">0</div><div class="kpi-sub">Sensitive / sanitized</div></div>
+    <div class="card"><div class="kpi-label">Broker p50 Latency</div><div class="kpi-value" style="color:var(--allow)" id="kpi-p50">0.00 ms</div><div class="kpi-sub" id="kpi-p95">p95: 0.00 ms</div></div>
+    <div class="card"><div class="kpi-label">Mean Risk Score</div><div class="kpi-value" style="color:var(--accent)" id="kpi-risk">0.0</div><div class="kpi-sub">Scale: 0 – 100</div></div>
+  </section>
+
+  <section class="two-col">
+    <div class="card">
+      <h2>Risk Score Distribution</h2>
+      <div id="risk-bars"></div>
+    </div>
+    <div class="card">
+      <h2>Detected Multi-Step Attack Chains</h2>
+      <div id="chains-box" style="color:var(--muted);font-size:0.86rem;">No multi-step chains detected yet.</div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Live Audit Trail</h2>
+    <div class="controls">
+      <button class="filter active" data-dec="ALL" onclick="setDec('ALL')">All</button>
+      <button class="filter" data-dec="BLOCK" onclick="setDec('BLOCK')">BLOCK</button>
+      <button class="filter" data-dec="STEP_UP" onclick="setDec('STEP_UP')">STEP_UP</button>
+      <button class="filter" data-dec="MONITOR" onclick="setDec('MONITOR')">MONITOR</button>
+      <button class="filter" data-dec="ALLOW" onclick="setDec('ALLOW')">ALLOW</button>
+      <select id="agent-filter" onchange="renderTable()"><option value="ALL">All Agents</option></select>
+      <input type="text" id="search-input" placeholder="Search tool, reason, signal, chain..." oninput="renderTable()" style="flex:1;min-width:220px;" />
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Seq</th><th>Time (UTC)</th><th>Agent</th><th>Tool / Resource</th>
+            <th>Decision</th><th>Risk</th><th>Signals &amp; Chains</th><th>Latency</th><th>Reason &amp; Hash</th>
+          </tr>
+        </thead>
+        <tbody id="audit-tbody"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+<script>
+let state = { records: [] };
+let activeDec = 'ALL';
+let polling = true;
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function setDec(dec) {
+  activeDec = dec;
+  document.querySelectorAll('button.filter[data-dec]').forEach(b => b.classList.toggle('active', b.dataset.dec === dec));
+  renderTable();
+}
+
+function togglePoll() {
+  polling = !polling;
+  document.getElementById('toggle-poll').textContent = polling ? 'Pause' : 'Resume';
+  document.getElementById('refresh-status').textContent = polling ? 'LIVE · 2s' : 'PAUSED';
+}
+
+function renderBars(dist, total) {
+  const bands = [
+    { key: 'Low', label: 'Low (0-39)', color: 'var(--allow)' },
+    { key: 'Medium', label: 'Medium (40-64)', color: 'var(--monitor)' },
+    { key: 'High', label: 'High (65-84)', color: 'var(--stepup)' },
+    { key: 'Critical', label: 'Critical (85+)', color: 'var(--block)' }
+  ];
+  const denom = Math.max(1, total);
+  document.getElementById('risk-bars').innerHTML = bands.map(b => {
+    const count = dist[b.key] || 0;
+    const pct = Math.round((count / denom) * 100);
+    return `<div class="bar-row"><span>${b.label}</span><div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:${b.color}"></div></div><span class="mono">${count} (${pct}%)</span></div>`;
+  }).join('');
+}
+
+function renderChains(chains) {
+  const entries = Object.entries(chains || {});
+  const box = document.getElementById('chains-box');
+  if (!entries.length) {
+    box.innerHTML = '<span style="color:var(--muted)">No multi-step attack chains detected yet.</span>';
+    return;
+  }
+  box.innerHTML = entries.map(([name, count]) => `<span class="chain-pill">${esc(name)} <span>×${count}</span></span>`).join('');
+}
+
+function renderTable() {
+  const agentSel = document.getElementById('agent-filter').value;
+  const q = document.getElementById('search-input').value.trim().toLowerCase();
+  const rows = (state.records || []).filter(r => {
+    if (activeDec !== 'ALL' && r.decision !== activeDec) return false;
+    if (agentSel !== 'ALL' && r.agent !== agentSel) return false;
+    if (q) {
+      const hay = `${r.agent} ${r.tool} ${r.resource} ${r.reason} ${(r.triggered_signals||[]).join(' ')}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+  document.getElementById('audit-tbody').innerHTML = rows.slice(0, 250).map(r => {
+    const sigs = (r.triggered_signals || []).map(s => {
+      const cls = String(s).startsWith('chain:') ? 'sig-tag sig-chain' : 'sig-tag';
+      return `<span class="${cls}">${esc(s)}</span>`;
+    }).join('');
+    const shortTs = String(r.ts || '').replace('T', ' ').slice(11, 19);
+    const shortHash = String(r.hash || '').slice(0, 12);
+    return `<tr>
+      <td class="mono">${esc(r.seq)}</td>
+      <td class="mono">${esc(shortTs)}</td>
+      <td class="mono">${esc(r.agent)}</td>
+      <td><div class="mono">${esc(r.tool)}</div><div style="color:var(--muted);font-size:0.74rem">${esc(r.resource)}</div></td>
+      <td><span class="dec dec-${esc(r.decision)}">${esc(r.decision)}</span></td>
+      <td class="mono">${esc(r.risk_score ?? '-')} <span style="color:var(--muted)">(${esc(r.risk_level ?? '-')})</span></td>
+      <td>${sigs || '<span style="color:var(--muted)">-</span>'}</td>
+      <td class="mono">${r.latency_ms != null ? Number(r.latency_ms).toFixed(3) + ' ms' : '-'}</td>
+      <td><div>${esc(r.reason)}</div><div class="mono" style="color:var(--muted);margin-top:3px">sha256: ${esc(shortHash)}…</div></td>
+    </tr>`;
+  }).join('');
+}
+
+async function refresh() {
+  if (!polling) return;
+  try {
+    const res = await fetch('/api/audit');
+    const data = await res.json();
+    state = data;
+    document.getElementById('log-path').textContent = `Audit Log: ${data.log_path} · Updated ${new Date().toLocaleTimeString()}`;
+    const ib = document.getElementById('integrity-badge');
+    ib.textContent = data.integrity.ok ? 'CHAIN: VALID' : 'CHAIN: TAMPERED';
+    ib.className = 'badge ' + (data.integrity.ok ? 'badge-valid' : 'badge-invalid');
+    const k = data.kpis;
+    document.getElementById('kpi-total').textContent = k.total_calls;
+    document.getElementById('kpi-allow').textContent = `${k.allowed} allowed`;
+    document.getElementById('kpi-block').textContent = k.blocked;
+    document.getElementById('kpi-stepup').textContent = k.step_up;
+    document.getElementById('kpi-monitor').textContent = k.monitored;
+    document.getElementById('kpi-p50').textContent = `${k.p50_ms.toFixed(3)} ms`;
+    document.getElementById('kpi-p95').textContent = `p95: ${k.p95_ms.toFixed(3)} ms · p99: ${k.p99_ms.toFixed(3)} ms`;
+    document.getElementById('kpi-risk').textContent = k.avg_risk.toFixed(1);
+    renderBars(data.risk_distribution, k.total_calls);
+    renderChains(data.chains);
+
+    const sel = document.getElementById('agent-filter');
+    const cur = sel.value;
+    const agents = Array.from(new Set((data.records || []).map(r => r.agent))).sort();
+    sel.innerHTML = '<option value="ALL">All Agents</option>' + agents.map(a => `<option value="${esc(a)}">${esc(a)}</option>`).join('');
+    if (agents.includes(cur)) sel.value = cur;
+    renderTable();
+  } catch (e) {
+    console.error('SOC poll error:', e);
+  }
+}
+
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>
+"""
+
+
+def _percentile(ordered: list[float], pct: float) -> float:
+    if not ordered:
+        return 0.0
+    idx = min(len(ordered) - 1, round(pct / 100.0 * (len(ordered) - 1)))
+    return round(ordered[idx], 3)
+
+
+def build_snapshot(log_path: Path) -> dict[str, Any]:
+    """Read audit.jsonl and compute live SOC KPIs, risk bands, chains, and hash-chain status."""
+    records: list[dict[str, Any]] = []
+    if log_path.exists():
+        for raw in log_path.read_text(encoding="utf-8").splitlines():
+            if raw.strip():
+                try:
+                    records.append(json.loads(raw))
+                except json.JSONDecodeError:
+                    continue
+
+    ok, integrity_msg = verify_log(log_path) if records else (True, "empty log")
+    decisions = Counter(str(r.get("decision", "")) for r in records)
+    risk_levels = Counter(str(r.get("risk_level", "")) for r in records if r.get("risk_level"))
+    risk_scores = [float(r["risk_score"]) for r in records if isinstance(r.get("risk_score"), (int, float))]
+    latencies = sorted(float(r["latency_ms"]) for r in records if isinstance(r.get("latency_ms"), (int, float)))
+
+    chains: Counter[str] = Counter()
+    for r in records:
+        sigs = r.get("triggered_signals")
+        if isinstance(sigs, list):
+            for sig in sigs:
+                s = str(sig)
+                if s.startswith("chain:"):
+                    chains[s.split("(", 1)[0]] += 1
+
+    return {
+        "log_path": str(log_path.resolve()),
+        "integrity": {"ok": ok, "detail": integrity_msg.splitlines()[0] if integrity_msg else ""},
+        "kpis": {
+            "total_calls": len(records),
+            "allowed": decisions["ALLOW"],
+            "monitored": decisions["MONITOR"],
+            "step_up": decisions["STEP_UP"],
+            "blocked": decisions["BLOCK"],
+            "p50_ms": _percentile(latencies, 50),
+            "p95_ms": _percentile(latencies, 95),
+            "p99_ms": _percentile(latencies, 99),
+            "avg_risk": round(sum(risk_scores) / len(risk_scores), 1) if risk_scores else 0.0,
+        },
+        "risk_distribution": {
+            "Low": risk_levels["Low"],
+            "Medium": risk_levels["Medium"],
+            "High": risk_levels["High"],
+            "Critical": risk_levels["Critical"],
+        },
+        "chains": dict(sorted(chains.items())),
+        "records": list(reversed(records[-500:])),
+    }
+
+
+def make_handler(log_path: Path) -> type[BaseHTTPRequestHandler]:
+    class DashboardHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path).path
+            if parsed in ("/", "/index.html"):
+                body = DASHBOARD_HTML.encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if parsed == "/api/audit":
+                payload = json.dumps(build_snapshot(log_path)).encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    return DashboardHandler
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Sentinel ZeroTrust AI Real-Time SOC Dashboard")
+    parser.add_argument(
+        "--log",
+        default=os.environ.get("SENTINEL_AUDIT_LOG", "audit.jsonl"),
+        help="Path to the broker JSONL audit log (default: audit.jsonl)",
+    )
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8500, help="Bind port (default: 8500)")
+    args = parser.parse_args()
+
+    log_path = Path(args.log)
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(log_path))
+    print(f"SOC Dashboard running at http://{args.host}:{args.port} (reading {log_path})", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

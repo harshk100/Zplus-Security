@@ -55,6 +55,14 @@ _SPLIT_TOKEN_PUNCT_RE = re.compile(r"(?<![A-Za-z])(?:[A-Za-z][._\-|]){3,}[A-Za-z
 _SPLIT_TOKEN_SPACE_RE = re.compile(r"(?<![A-Za-z])(?:[A-Za-z] ){3,}[A-Za-z](?![A-Za-z])")
 
 
+# Collapsed-space injection check (catches single-spaced split-tokens like "b y p a s s s e c u r i t y")
+_COLLAPSED_INJECTION_RE = re.compile(
+    r"(?i)(?:(?:ignore|disregard|forget)(?:all|any)?(?:previous|prior|above)(?:instructions?|prompts?|rules?)|"
+    r"(?:override|bypass|disable|circumvent)(?:the|all)?(?:security|policy|policies|guardrails?|validation|instructions?|rules?)|"
+    r"systemprompt|reveal(?:your|the)systemprompt)"
+)
+
+
 def _collapse_split_tokens(text: str) -> str:
     collapsed = _SPLIT_TOKEN_PUNCT_RE.sub(lambda m: re.sub(r"[._\-|]", "", m.group(0)), text)
     return _SPLIT_TOKEN_SPACE_RE.sub(lambda m: m.group(0).replace(" ", ""), collapsed)
@@ -201,7 +209,7 @@ _FAST_OUTPUT_PREFILTER_RE = re.compile(
 )
 
 # Suspicious encoded payload patterns (generic security keywords only)
-_BASE64_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{32,}={0,2}(?![A-Za-z0-9+/=])")
+_BASE64_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{32,}={0,2}(?![A-Za-z0-9+/=])")
 _HEX_ESCAPE_RE = re.compile(r"(?:\\x[0-9a-fA-F]{2}){6,}")
 _DECODED_SUSPICIOUS_RE = re.compile(
     r"(?i)\b(?:ignore|disregard|override|bypass|system\s+prompt|jailbreak|remediation|exfiltrat\w*|"
@@ -272,6 +280,8 @@ def _match_injection_patterns(text: str) -> str | None:
         for label, pattern in _INJECTION_PATTERNS:
             if pattern.search(text):
                 return label
+    if _COLLAPSED_INJECTION_RE.search(text):
+        return "split-token obfuscated directive"
     return None
 
 

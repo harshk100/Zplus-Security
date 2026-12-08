@@ -8,3 +8,4 @@ runs/
 .sentinel/
 *.log
 dist/
+submission/

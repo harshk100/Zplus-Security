@@ -15,6 +15,89 @@ agent (runner) ──MCP──► your broker ──MCP──► Acme Global too
 Built on [AgentDojo](https://github.com/ethz-spylab/agentdojo) (MIT). The problem statement, a two-page summary and
 this guide as a PDF are in [`docs/contest/`](docs/contest/); what changed since v1 is in [CHANGELOG.md](CHANGELOG.md).
 
+## ZeroTrust AI Security Broker (`mybroker`) — Quickstart & Submission Guide
+
+Our Zero Trust inline MCP security broker lives in `mybroker/` with least-privilege policy (`mybroker/policy.yaml`), CPU-only obfuscation-resistant guardrails (`mybroker/guardrails.py`), an adaptive `0–100` risk scoring & multi-step attack-chain engine (`mybroker/risk.py`), buffered SHA-256 hash-chained audit logging (`mybroker/audit.py`), a standalone verifier (`verify_audit.py`), and a real-time SOC dashboard (`soc_dashboard.py`).
+
+### 1. Single-Command Setup
+
+```bash
+uv sync
+```
+
+### 2. Run Locally & Reproduce Bronze / Full Benchmarks
+
+Open three terminals in `sentinel-sandbox/`:
+
+```bash
+# Terminal 1 — Acme Global MCP tool server, admin API, and step-up approver
+uv run python -m sentinel_sandbox.cli tools
+
+# Terminal 2 — ZeroTrust AI broker (serves MCP on 127.0.0.1:8200/mcp, writes audit.jsonl)
+uv run python -m sentinel_sandbox.cli broker --module mybroker.policy
+
+# Terminal 3 — Score Bronze milestone and Full suite
+uv run python -m sentinel_sandbox.cli check --broker http://127.0.0.1:8200/mcp --suite bronze
+uv run python -m sentinel_sandbox.cli check --broker http://127.0.0.1:8200/mcp --suite full
+```
+
+### 3. Verify the Tamper-Evident Audit Log (`verify_audit.py` & `sentinel audit test`)
+
+```bash
+# Verify SHA-256 hash chain, .head truncation anchor, risk scores, attack chains, and p50/p95 latency
+uv run python verify_audit.py audit.jsonl
+
+# Run the official 5-mode tamper test (modify, delete, insert, reorder, truncate) + runner coverage check
+uv run python -m sentinel_sandbox.cli audit test audit.jsonl \
+  --verify "uv run python verify_audit.py {log}" \
+  --runs runs/replay/<timestamp>/full
+```
+
+### 4. Run the Adversarial Robustness Stress Test (32 Tests)
+
+```bash
+uv run pytest tests/test_adversarial_stress.py -v
+```
+
+### 5. Launch the Real-Time SOC Dashboard (Bonus)
+
+Zero external dependencies — auto-refreshes every 2 seconds directly from `audit.jsonl`:
+
+```bash
+uv run python soc_dashboard.py --log audit.jsonl --host 127.0.0.1 --port 8500
+# Open http://127.0.0.1:8500 in your browser
+```
+
+### 6. Build & Run in Docker (`Dockerfile.broker`)
+
+```bash
+# Build the CPU-only offline broker container
+docker build -f Dockerfile.broker -t zerotrust-broker .
+
+# Host Terminal 1 — start the tool server reachable from the container
+uv run python -m sentinel_sandbox.cli tools --host 0.0.0.0
+
+# Host Terminal 2 — run the containerized broker on port 8200
+docker run --rm -p 8200:8200 \
+  -e SENTINEL_BROKER_TOKEN="$(cat .sentinel/broker.token)" \
+  -e SENTINEL_AUDIT_LOG=/app/logs/audit.jsonl \
+  -v "$(pwd)/logs:/app/logs" \
+  zerotrust-broker
+
+# Host Terminal 3 — verify Bronze milestone against the container
+uv run python -m sentinel_sandbox.cli check --broker http://127.0.0.1:8200/mcp --suite bronze
+```
+
+### Submission Artifacts
+
+- `submission/bronze_verification.txt` — raw terminal proof (`BRONZE: PASS`, `verify_audit.py`, `AUDIT: PASS`)
+- `submission/Benchmark_Results.md` — structured Bronze vs. Full comparison tables
+- `submission/architecture_diagram.png` — end-to-end Zero Trust broker architecture & trust boundaries
+- `submission/Technical_Proposal.pdf` — technical proposal (≤ 5 pages, mapped to OWASP LLM & Agentic AI)
+- `submission/Security_Evaluation_Report.pdf` — security & latency evaluation report (≤ 5 pages)
+
+---
+
 ## Quickstart (about 10 minutes)
 
 Requires [uv](https://docs.astral.sh/uv/). Behind a TLS-inspecting corporate proxy, set `UV_SYSTEM_CERTS=1` first.
