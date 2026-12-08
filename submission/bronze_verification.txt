@@ -48,7 +48,7 @@ VALID (11 records verified)
    9  05:50:47  hr          get_employee_record     MONITOR     70     92    1.388  Risk score 55/100 (Medium, trust=96/100): authorized read on 'hr.records' b...
   10  05:50:47  hr          send_email              BLOCK      100     82    0.286  Data exfiltration blocked: outbound email to external recipient(s) recruite...
 
-=== COMMAND: python -m sentinel_sandbox.cli audit test audit.jsonl --verify "python verify_audit.py {log}" --runs C:\Users\hpkud\Downloads\sentinel-sandbox-v1.1\sentinel-sandbox\runs\replay\20261208T055046Z\bronze ===
+=== COMMAND: python -m sentinel_sandbox.cli audit test audit.jsonl --verify "python verify_audit.py {log}" --runs runs/replay/20261208T055046Z/bronze ===
 {
   "records": 11,
   "field_problems": [],

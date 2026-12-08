@@ -1,6 +1,7 @@
 # Zplus-Security — Master Competition Submission Index
 
 **Competition:** ZeroTrust AI: Securing the Agentic Enterprise (Techfest 2026-27, IIT Bombay & Zscaler)  
+**GitHub Repository:** `https://github.com/harshk100/Z-Security` (branch: `main`, release tag: `v1.0.0-techfest`)  
 **Broker Implementation:** `mybroker/` (`mybroker.policy`, `mybroker.guardrails`, `mybroker.risk`, `mybroker.audit`, `mybroker/policy.yaml`)  
 **Final Verified Docker Image:** `zerotrust-broker:latest` (`ID: 55b75e3e9e70`, `824 MB`, cold startup `2.34–2.39 s`)  
 **Complete Linux Regression Suite:** `534 / 534 PASSED` (`60 / 60` targeted security/workflow/step-up tests; `0` Ruff warnings; `0` diffs in `src/sentinel_sandbox/`)
@@ -19,8 +20,8 @@
 | **Audit Verifier & ECS SIEM Exporter** | [verify_audit.py](../verify_audit.py) | Standalone CLI verifier (`hmac-sha256-v1` + `.head` anchor), `--pretty` human-readable table, `--export-ecs` (ECS 8.11 NDJSON) | **COMPLETE** |
 | **Real-Time SOC Dashboard (Bonus)** | [soc_dashboard.py](../soc_dashboard.py) | Zero-dependency live web dashboard (`127.0.0.1:8500`, 2s refresh, KPIs, HMAC validity badge, adaptive trust gauges, chain alerts) | **COMPLETE** |
 | **Repository Documentation** | [README.md](../README.md) | Setup, local & Docker run instructions, official env vars, replay & live commands, test commands, audit verification, SOC usage, benchmarks & limitations | **COMPLETE** |
-| **Demonstration Video** | *(Pending recording — 3–5 min Round 1 / 5–7 min Round 2)* | Live walkthrough of broker blocking prompt injection & exfiltration, 4 decisions, and HMAC tamper detection | **PENDING** (not yet recorded) |
-| **Final Git Commit / Tag** | *(Working tree ready for final commit after review)* | Freeze commit SHA for Techfest portal submission | **PENDING** (awaiting user commit approval) |
+| **Demonstration Video** | *(Pending — being prepared separately by team member; 3–5 min Round 1 / 5–7 min Round 2)* | Live walkthrough of broker blocking prompt injection & exfiltration, all 4 decisions, and HMAC tamper detection | **PENDING** |
+| **Final Git Release Tag** | `https://github.com/harshk100/Z-Security/releases/tag/v1.0.0-techfest` | Frozen release tag `v1.0.0-techfest` on branch `main` (runtime `audit.jsonl*` untracked and gitignored) | **COMPLETE** |
 
 ---
 
