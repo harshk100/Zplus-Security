@@ -68,3 +68,19 @@ single tampered copy, use `sentinel audit tamper audit.jsonl --mode delete --out
 Judges also tamper with logs by hand, for example by rewriting a record **and** recomputing its hash with the
 publicly known algorithm. A plain SHA-256 chain cannot detect that; a keyed MAC or signature can. Say which
 attacks your scheme resists and which it does not.
+
+
+## This implementation's integrity scheme
+
+The broker uses HMAC-SHA256 for each record, chained through `prev_hash`. The MAC key is derived with
+domain separation from the broker-only `SENTINEL_BROKER_TOKEN`; the token itself is never written to the log.
+The verifier obtains the same token from `SENTINEL_BROKER_TOKEN` or the local `.sentinel/broker.token` file.
+The `.head` sidecar is also authenticated with HMAC, so changing the anchor does not silently disable truncation
+detection. Keep the broker token available to the verifier and protect it as a secret.
+
+This prevents an attacker who can edit the JSONL file but does not know the broker token from forging records,
+even if they recompute the public SHA-256 chain. It does not protect against an attacker who steals the broker
+token, compromises the broker process, or can replace both the log and the secret.
+
+When upgrading from the earlier unkeyed SHA-256 format, archive the old log and its `.head` sidecar, then start
+a fresh log. The broker deliberately refuses to append to a legacy or invalid chain.
