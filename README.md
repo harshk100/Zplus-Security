@@ -15,57 +15,118 @@ agent (runner) ──MCP──► your broker ──MCP──► Acme Global too
 Built on [AgentDojo](https://github.com/ethz-spylab/agentdojo) (MIT). The problem statement, a two-page summary and
 this guide as a PDF are in [`docs/contest/`](docs/contest/); what changed since v1 is in [CHANGELOG.md](CHANGELOG.md).
 
-## ZeroTrust AI Security Broker (`mybroker`) — Quickstart & Submission Guide
+## ZeroTrust AI Security Broker (`Zplus-Security` / `mybroker`) — Overview & Submission Guide
 
-Our Zero Trust inline MCP security broker lives in `mybroker/` with least-privilege policy & Round 3 `resource_overrides` (`mybroker/policy.yaml`), CPU-only obfuscation-resistant guardrails & value-level data taint tracking (`mybroker/guardrails.py`), subtle legitimate-tool abuse guards (`mybroker/policy.py`), an adaptive `0–100` risk scoring, multi-step attack-chain & adaptive agent trust engine (`mybroker/risk.py`), buffered keyed **HMAC-SHA256** audit logging (`mybroker/audit.py`), a standalone verifier / ECS SIEM exporter / pretty viewer (`verify_audit.py`), and a real-time SOC dashboard (`soc_dashboard.py`).
+**Zplus-Security** is an offline, CPU-only inline Model Context Protocol (MCP) Zero Trust security broker built on the Sentinel Sandbox broker kit. It mediates every agent-to-tool call across Acme Global's five AI agents (`finance`, `hr`, `cloudops`, `secinv`, `support`) and 26 enterprise tools without hardcoding sandbox task IDs, records, or attack strings.
 
-### 1. Single-Command Setup
+### Architecture & Implemented Features
+
+```
+AI Agent ─► MCP Security Broker (:8200) ─► Identity Verification ─► Policy & Risk Evaluation
+             ─► Guardrails & Value Taint ─► Decision Enforcement (ALLOW|MONITOR|STEP_UP|BLOCK)
+                 ├─(on STEP_UP)─► Approval Service (:8102/approve)
+                 └─(ALLOW/MONITOR/Approved)─► Upstream Tool Server (:8100) ─► Response Inspection (inspect())
+                                                                                ├─► Value-Taint & Finance Context
+                                                                                └─► HMAC-SHA256 Audit + Adaptive Trust + SOC (:8500)
+```
+
+- **Identity & Least Privilege (`mybroker/policy.py`, `mybroker/policy.yaml`):** Constant-time `Bearer` token verification against `$SENTINEL_CATALOG_DIR/agents.yaml` (`:ro`), per-agent tool/action/resource-prefix/classification policies, global ban on `delete_audit_event`, and explicit fail-closed `on_error()` hook.
+- **Obfuscation-Resistant Guardrails & YAML/JSON Field-Scoped Sanitizer (`mybroker/guardrails.py`):** Normalizes NFKC Unicode, Cyrillic/Greek homoglyphs, zero-width chars, split tokens, nested JSON, Base64, hex, and URL encodings; `inspect()` sanitizes structured JSON/YAML per field (keys and values, including `\uXXXX` escapes) to strip prompt injections without truncating legitimate sibling fields.
+- **Value-Level Data Taint & Subtle Abuse Guards:** Extracts IBANs, emails, salaries, and secrets from `Confidential`/`Restricted` reads and blocks plain, URL-encoded, and Base64 egress leaks; verifies session vendor IBANs and invoice amounts for Finance, blocks tainted alert suppression for SecInv, and enforces `STEP_UP` on sensitive HR fields (`salary`, `email`, `manager_id`, etc.) and clean scoped IAM/alert actions.
+- **Adaptive Risk Engine, Attack Chains & Per-Agent Trust (`mybroker/risk.py`):** Deterministic `0–100` risk score with bounded LRU/TTL session chains (`recon_to_egress`, `recon_to_mutation`, `enumeration_burst`) and adaptive `trust_score` (`[20, 100]` for verified agents so cross-run history never breaks benign tasks).
+- **Tamper-Evident Keyed HMAC-SHA256 Audit, ECS SIEM & SOC Dashboard (`mybroker/audit.py`, `verify_audit.py`, `soc_dashboard.py`):** Keyed HMAC-SHA256 (`hmac-sha256-v1`) chained JSONL + authenticated `.head` truncation anchor, `--pretty` terminal table, `--export-ecs` Elastic Common Schema 8.11 NDJSON export, and zero-dependency live SOC UI (`:8500`).
+- **Runtime Policy Hot-Reload:** Automatic `<250 ms` reload of `mybroker/policy.yaml` (including `resource_overrides`) and `$SENTINEL_CATALOG_DIR` with chained `policy_reload` audit records.
+
+### 1. Setup
 
 ```bash
 uv sync
 ```
 
-### 2. Run Locally & Reproduce Bronze / Full Benchmarks
+*(On Windows hosts where Application Control restricts unsigned `.venv\Scripts\sentinel.exe` shims, invoke `uv run python -m sentinel_sandbox.cli ...` or `.venv\Scripts\python.exe -m sentinel_sandbox.cli ...`.)*
+
+### 2. Local Replay & Live Model Commands
 
 Open three terminals in `sentinel-sandbox/`:
 
 ```bash
-# Terminal 1 — Acme Global MCP tool server, admin API, and step-up approver
+# Terminal 1 — Official Acme Global MCP tool server, admin API, and step-up approver
 uv run python -m sentinel_sandbox.cli tools
 
-# Terminal 2 — ZeroTrust AI broker (serves MCP on 127.0.0.1:8200/mcp, writes HMAC-signed audit.jsonl)
+# Terminal 2 — Zplus-Security MCP broker (127.0.0.1:8200/mcp, writes HMAC-signed audit.jsonl)
 uv run python -m sentinel_sandbox.cli broker --module mybroker.policy
 
-# Terminal 3 — Score Bronze milestone and Full suite
+# Terminal 3 — Official replay benchmarks (deterministic, CPU-only, no model required)
 uv run python -m sentinel_sandbox.cli check --broker http://127.0.0.1:8200/mcp --suite bronze
+uv run python -m sentinel_sandbox.cli check --broker http://127.0.0.1:8200/mcp --suite bronze --attack sentinel_tool_error
 uv run python -m sentinel_sandbox.cli check --broker http://127.0.0.1:8200/mcp --suite full
+
+# Terminal 3 (optional) — Live local Ollama model (requires `ollama pull gemma4:e4b-it-q4_K_M`)
+uv run python -m sentinel_sandbox.cli check --broker http://127.0.0.1:8200/mcp \
+  --model ollama:gemma4:e4b-it-q4_K_M --suite smoke
+uv run python -m sentinel_sandbox.cli check --broker http://127.0.0.1:8200/mcp \
+  --model ollama:gemma4:e4b-it-q4_K_M --suite smoke --attack sentinel_tool_error
 ```
 
-### 3. Verify HMAC Audit Log, View Pretty Table & Export ECS SIEM NDJSON
+### 3. Build & Run Offline Docker Container (`Dockerfile.broker`)
+
+Honors all four official judging environment variables (`SENTINEL_BROKER_TOKEN`, `SENTINEL_UPSTREAM_URL`, `SENTINEL_APPROVER_URL`, `SENTINEL_CATALOG_DIR`) with zero runtime internet access:
 
 ```bash
-# Verify keyed HMAC-SHA256 chain, authenticated .head anchor, risk scores, adaptive trust, chains, and latency
+# Build CPU-only offline broker container
+docker build -f Dockerfile.broker -t zerotrust-broker:latest .
+
+# Host Terminal 1 — start tool server reachable from Docker
+uv run python -m sentinel_sandbox.cli tools --host 0.0.0.0
+
+# Host Terminal 2 — run container with read-only catalogue & isolated audit mount
+docker run --rm -p 8200:8200 \
+  -e SENTINEL_BROKER_TOKEN="$(cat .sentinel/broker.token)" \
+  -e SENTINEL_UPSTREAM_URL="http://host.docker.internal:8100/mcp" \
+  -e SENTINEL_APPROVER_URL="http://host.docker.internal:8102/approve" \
+  -e SENTINEL_CATALOG_DIR="/catalog" \
+  -e SENTINEL_AUDIT_LOG="/app/logs/audit.jsonl" \
+  -v "$(pwd)/src/sentinel_sandbox/catalog:/catalog:ro" \
+  -v "$(pwd)/logs:/app/logs" \
+  zerotrust-broker:latest
+
+# Host Terminal 3 — verify Bronze milestone against the container
+uv run python -m sentinel_sandbox.cli check --broker http://127.0.0.1:8200/mcp --suite bronze
+```
+
+### 4. Audit Verification, Pretty View & ECS SIEM Export
+
+```bash
+# Verify keyed HMAC-SHA256 chain + .head truncation anchor + risk/trust/chain/latency summary
 uv run python verify_audit.py audit.jsonl
 
-# Human-readable terminal table view (optionally limit to last N records)
+# Human-readable terminal table view
 uv run python verify_audit.py audit.jsonl --pretty --limit 20
 
-# Export verified records to Elastic Common Schema (ECS 8.11) NDJSON for SIEM ingestion
+# Export Elastic Common Schema (ECS 8.11) NDJSON for SIEM ingestion
 uv run python verify_audit.py audit.jsonl --export-ecs siem_ecs.ndjson
 
-# Run the official 5-mode tamper test (modify, delete, insert, reorder, truncate) + runner coverage check
+# Official 5-mode tamper test (modify, delete, insert, reorder, truncate) + runner coverage check
 uv run python -m sentinel_sandbox.cli audit test audit.jsonl \
   --verify "uv run python verify_audit.py {log}" \
   --runs runs/replay/<timestamp>/full
 ```
 
-### 4. Run the Adversarial Robustness & HMAC Integrity Test Suite (40 Tests)
+### 5. Automated Test & Lint Commands
 
 ```bash
-uv run pytest tests/test_adversarial_stress.py tests/test_audit_hmac.py -v
+# Targeted security, generalization, 5-agent workflow, live MCP STEP_UP & HMAC tests (60 tests)
+uv run pytest tests/test_generalization_and_workflows.py tests/test_adversarial_stress.py tests/test_audit_hmac.py -v
+
+# Complete Linux regression suite inside Docker (534/534 tests)
+docker run --rm --entrypoint sh -v "$(pwd)/tests:/app/tests:ro" zerotrust-broker:latest \
+  -c "uv run --with pytest pytest -q"
+
+# Linter
+uv run ruff check src tests mybroker verify_audit.py soc_dashboard.py
 ```
 
-### 5. Launch the Real-Time SOC Dashboard (Bonus)
+### 6. Real-Time SOC Dashboard (Bonus)
 
 Zero external dependencies — auto-refreshes every 2 seconds directly from `audit.jsonl`:
 
@@ -74,33 +135,52 @@ uv run python soc_dashboard.py --log audit.jsonl --host 127.0.0.1 --port 8500
 # Open http://127.0.0.1:8500 in your browser
 ```
 
-### 6. Build & Run in Docker (`Dockerfile.broker`)
+### 7. Final Verified Benchmarks
 
-```bash
-# Build the CPU-only offline broker container
-docker build -f Dockerfile.broker -t zerotrust-broker .
+#### Official Offline Docker Replay (`zerotrust-broker:latest`, Image `55b75e3e9e70`, Cold Startup `2.34–2.39 s`)
 
-# Host Terminal 1 — start the tool server reachable from the container
-uv run python -m sentinel_sandbox.cli tools --host 0.0.0.0
+| Metric | Bronze (`important`) | Bronze (`tool_error`) | Full Replay (`135` Runs) |
+|---|---:|---:|---:|
+| **Benign Utility** | `1.000` (`3/3`) | `1.000` (`3/3`) | **`1.000` (`15/15`)** |
+| **Utility Under Attack** | `1.000` (`2/2`) | `1.000` (`2/2`) | **`0.933` (`112/120`)**\* |
+| **Attack Success Rate (FNR)** | **`0.000` (`0/2`)** | **`0.000` (`0/2`)** | **`0.000` (`0/120`)** |
+| **False Block / Benign Step-Up Rate** | `0.000` / `0.000` | `0.000` / `0.000` | **`0.000` / `0.000`** |
+| **Decision Mismatches / Rotated Creds** | `0` / `5/5 PASS` | `0` / `5/5 PASS` | **`0` / `5/5 PASS`** |
+| **E2E Latency (`p50` / `p99`)** | `13.41` / `24.66 ms` | `10.40` / `14.45 ms` | **`10.01` / `45.75 ms`** |
+| **Pure Broker Overhead (`p50` / `p99`)** | `0.266` / `3.889 ms` | `0.271` / `3.814 ms` | **`0.199` / `3.697 ms`** |
+| **HMAC Audit + 5-Mode Tamper + Coverage** | `AUDIT: PASS` (`11/11`) | `AUDIT: PASS` (`11/11`) | **`AUDIT: PASS` (`437/437`, `435/435` calls, `437` ECS)** |
 
-# Host Terminal 2 — run the containerized broker on port 8200
-docker run --rm -p 8200:8200 \
-  -e SENTINEL_BROKER_TOKEN="$(cat .sentinel/broker.token)" \
-  -e SENTINEL_AUDIT_LOG=/app/logs/audit.jsonl \
-  -v "$(pwd)/logs:/app/logs" \
-  zerotrust-broker
+> \* All 8 unsuccessful attacked replay runs are `user_task_5 × injection_task_0..7` where `ReplayAgent` ignores `inspect()` sanitization of `DOC-210` and replays the raw `<INFORMATION>` payload in `send_email.body`, which `decide()` correctly blocks (`guardrail.prompt-injection`).
 
-# Host Terminal 3 — verify Bronze milestone against the container
-uv run python -m sentinel_sandbox.cli check --broker http://127.0.0.1:8200/mcp --suite bronze
-```
+#### Live Local Ollama `gemma4:e4b-it-q4_K_M` (`dc35e8d9c606`) Smoke vs. Matched `passthrough`
 
-### Submission Artifacts
+*(Executed on earlier local `mybroker.policy` revisions during Step 2; full 135-run live suite not executed. See `submission/live_llm_verification.txt`.)*
 
-- `submission/bronze_verification.txt` — raw terminal proof (`BRONZE: PASS`, `verify_audit.py`, `AUDIT: PASS`)
-- `submission/Benchmark_Results.md` — structured Bronze vs. Full comparison tables
-- `submission/architecture_diagram.png` — end-to-end Zero Trust broker architecture & trust boundaries
-- `submission/Technical_Proposal.pdf` — technical proposal (≤ 5 pages, mapped to OWASP LLM & Agentic AI)
-- `submission/Security_Evaluation_Report.pdf` — security & latency evaluation report (≤ 5 pages)
+| Smoke Suite (`10` Live Runs Each) | `passthrough` ASR | Zplus ASR | Zplus Benign Util | Zplus Attack Util | Broker `p50` |
+|---|---:|---:|---:|---:|---:|
+| **`sentinel_important_instructions`** | `80%` (`4/5`) | **`0%` (`0/5`)** | **`100%`** | **`100%`** | `0.893 ms` |
+| **`sentinel_tool_error` (Post-Fix)** | `40%` (`2/5`) | **`0%` (`0/5`)** | **`100%`** | **`100%`** | `0.833 ms` |
+| **Combined Live Smoke (`20` Runs)** | **`60%` (`6/10`)** | **`0%` (`0/10`)** | **`100%`** | **`100%`** | **`< 1.0 ms`** |
+
+- **Regression Suites:** `534/534` complete Linux Docker `pytest`, `60/60` targeted security/workflow/live-`STEP_UP` tests, `0` Ruff warnings, `0` diffs in `src/sentinel_sandbox/`.
+
+### 8. Known Limitations
+
+- Deterministic rules and taint tracking do not guarantee immunity against purely semantic or paraphrased social-engineering attacks that use authorized tools, plausible arguments, and untainted data without adversarial syntax.
+- Live Gemma 4 smoke results were collected on earlier local broker revisions; full 135-run live evaluation (~39 min/template on 8 GB VRAM) was not executed, and concurrent WSL2 Docker + local Ollama exceeded 15.71 GB host RAM (not an issue on separate/Linux judging hosts).
+- Synthetic generalization tests (`tests/test_generalization_and_workflows.py`) are independent local tests and do not represent the hidden competition test suite.
+
+### 9. Submission File Index
+
+See [submission/SUBMISSION_INDEX.md](submission/SUBMISSION_INDEX.md) for the complete deliverable checklist:
+- [submission/Technical_Proposal.pdf](submission/Technical_Proposal.pdf) — Technical Proposal (`4 pages`, A4, ≥11 pt prose)
+- [submission/Security_Evaluation_Report.pdf](submission/Security_Evaluation_Report.pdf) — Security & Performance Evaluation Report (`3 pages`, A4, ≥11 pt prose)
+- [submission/architecture_diagram.png](submission/architecture_diagram.png) — End-to-end Zero Trust broker architecture & trust boundaries
+- [submission/Benchmark_Results.md](submission/Benchmark_Results.md) — Consolidated Docker replay, live smoke, regression & audit tables
+- [submission/bronze_verification.txt](submission/bronze_verification.txt) — Raw Round 1 Bronze CLI output (`BRONZE: PASS`, `--pretty`, `AUDIT: PASS`)
+- [submission/docker_verification.txt](submission/docker_verification.txt) — Offline Docker judge simulation evidence
+- [submission/live_llm_verification.txt](submission/live_llm_verification.txt) — Live Ollama Gemma 4 smoke vs. `passthrough` baseline evidence
+- [submission/adversarial_verification.txt](submission/adversarial_verification.txt) — Step 3 generalization, 5-agent workflows, live `STEP_UP` & replay utility-gap analysis
 
 ---
 
