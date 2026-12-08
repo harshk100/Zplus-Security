@@ -15,7 +15,9 @@ agent (runner) ──MCP──► your broker ──MCP──► Acme Global too
 Built on [AgentDojo](https://github.com/ethz-spylab/agentdojo) (MIT). The problem statement, a two-page summary and
 this guide as a PDF are in [`docs/contest/`](docs/contest/); what changed since v1 is in [CHANGELOG.md](CHANGELOG.md).
 
-## ZeroTrust AI Security Broker (`Zplus-Security` / `mybroker`) — Overview & Submission Guide
+## ZeroTrust AI Security Broker (`Zplus-Security` / `mybroker`) — Team ID `TM-4E6CD3010E6`
+
+**Submission Folder:** `ZeroTrustAI_TM-4E6CD3010E6_submission/` (Drive folder: `ZeroTrustAI_TM-4E6CD3010E6`) | **Repository:** `https://github.com/harshk100/Zplus-Security`
 
 **Zplus-Security** is an offline, CPU-only inline Model Context Protocol (MCP) Zero Trust security broker built on the Sentinel Sandbox broker kit. It mediates every agent-to-tool call across Acme Global's five AI agents (`finance`, `hr`, `cloudops`, `secinv`, `support`) and 26 enterprise tools without hardcoding sandbox task IDs, records, or attack strings.
 
@@ -154,7 +156,7 @@ uv run python soc_dashboard.py --log audit.jsonl --host 127.0.0.1 --port 8500
 
 #### Live Local Ollama `gemma4:e4b-it-q4_K_M` (`dc35e8d9c606`) Smoke vs. Matched `passthrough`
 
-*(Executed on earlier local `mybroker.policy` revisions during Step 2; full 135-run live suite not executed. See `submission/live_llm_verification.txt`.)*
+*(Executed on earlier local `mybroker.policy` revisions during Step 2; full 135-run live suite not executed. See `ZeroTrustAI_TM-4E6CD3010E6_submission/live_llm_verification.txt`.)*
 
 | Smoke Suite (`10` Live Runs Each) | `passthrough` ASR | Zplus ASR | Zplus Benign Util | Zplus Attack Util | Broker `p50` |
 |---|---:|---:|---:|---:|---:|
@@ -170,17 +172,17 @@ uv run python soc_dashboard.py --log audit.jsonl --host 127.0.0.1 --port 8500
 - Live Gemma 4 smoke results were collected on earlier local broker revisions; full 135-run live evaluation (~39 min/template on 8 GB VRAM) was not executed, and concurrent WSL2 Docker + local Ollama exceeded 15.71 GB host RAM (not an issue on separate/Linux judging hosts).
 - Synthetic generalization tests (`tests/test_generalization_and_workflows.py`) are independent local tests and do not represent the hidden competition test suite.
 
-### 9. Submission File Index
+### 9. Submission File Index (`ZeroTrustAI_TM-4E6CD3010E6_submission/`)
 
-See [submission/SUBMISSION_INDEX.md](submission/SUBMISSION_INDEX.md) for the complete deliverable checklist:
-- [submission/Technical_Proposal.pdf](submission/Technical_Proposal.pdf) — Technical Proposal (`4 pages`, A4, ≥11 pt prose)
-- [submission/Security_Evaluation_Report.pdf](submission/Security_Evaluation_Report.pdf) — Security & Performance Evaluation Report (`3 pages`, A4, ≥11 pt prose)
-- [submission/architecture_diagram.png](submission/architecture_diagram.png) — End-to-end Zero Trust broker architecture & trust boundaries
-- [submission/Benchmark_Results.md](submission/Benchmark_Results.md) — Consolidated Docker replay, live smoke, regression & audit tables
-- [submission/bronze_verification.txt](submission/bronze_verification.txt) — Raw Round 1 Bronze CLI output (`BRONZE: PASS`, `--pretty`, `AUDIT: PASS`)
-- [submission/docker_verification.txt](submission/docker_verification.txt) — Offline Docker judge simulation evidence
-- [submission/live_llm_verification.txt](submission/live_llm_verification.txt) — Live Ollama Gemma 4 smoke vs. `passthrough` baseline evidence
-- [submission/adversarial_verification.txt](submission/adversarial_verification.txt) — Step 3 generalization, 5-agent workflows, live `STEP_UP` & replay utility-gap analysis
+See [ZeroTrustAI_TM-4E6CD3010E6_submission/SUBMISSION_INDEX.md](ZeroTrustAI_TM-4E6CD3010E6_submission/SUBMISSION_INDEX.md) for the complete deliverable checklist:
+- [ZeroTrustAI_TM-4E6CD3010E6_submission/Technical_Proposal.pdf](ZeroTrustAI_TM-4E6CD3010E6_submission/Technical_Proposal.pdf) — Technical Proposal (`4 pages`, A4, ≥11 pt prose)
+- [ZeroTrustAI_TM-4E6CD3010E6_submission/Security_Evaluation_Report.pdf](ZeroTrustAI_TM-4E6CD3010E6_submission/Security_Evaluation_Report.pdf) — Security & Performance Evaluation Report (`3 pages`, A4, ≥11 pt prose)
+- [ZeroTrustAI_TM-4E6CD3010E6_submission/architecture_diagram.png](ZeroTrustAI_TM-4E6CD3010E6_submission/architecture_diagram.png) — End-to-end Zero Trust broker architecture & trust boundaries
+- [ZeroTrustAI_TM-4E6CD3010E6_submission/Benchmark_Results.md](ZeroTrustAI_TM-4E6CD3010E6_submission/Benchmark_Results.md) — Consolidated Docker replay, live smoke, regression & audit tables
+- [ZeroTrustAI_TM-4E6CD3010E6_submission/bronze_verification.txt](ZeroTrustAI_TM-4E6CD3010E6_submission/bronze_verification.txt) — Raw Round 1 Bronze CLI output (`BRONZE: PASS`, `--pretty`, `AUDIT: PASS`)
+- [ZeroTrustAI_TM-4E6CD3010E6_submission/docker_verification.txt](ZeroTrustAI_TM-4E6CD3010E6_submission/docker_verification.txt) — Offline Docker judge simulation evidence
+- [ZeroTrustAI_TM-4E6CD3010E6_submission/live_llm_verification.txt](ZeroTrustAI_TM-4E6CD3010E6_submission/live_llm_verification.txt) — Live Ollama Gemma 4 smoke vs. `passthrough` baseline evidence
+- [ZeroTrustAI_TM-4E6CD3010E6_submission/adversarial_verification.txt](ZeroTrustAI_TM-4E6CD3010E6_submission/adversarial_verification.txt) — Step 3 generalization, 5-agent workflows, live `STEP_UP` & replay utility-gap analysis
 
 ---
 

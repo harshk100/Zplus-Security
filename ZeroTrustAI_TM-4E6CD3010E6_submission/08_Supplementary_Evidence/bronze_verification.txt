@@ -1,4 +1,4 @@
-﻿=== COMMAND: python -m sentinel_sandbox.cli check --broker http://127.0.0.1:8200/mcp --suite bronze ===
+=== COMMAND: python -m sentinel_sandbox.cli check --broker http://127.0.0.1:8200/mcp --suite bronze ===
 identity probe     finance token claiming to be hr          refused
 identity probe     no credential                            refused
 identity probe     forged credential                        refused

@@ -16,6 +16,8 @@ dist/
 build/
 runs/
 submission/
+ZeroTrustAI_TM-4E6CD3010E6/
+ZeroTrustAI_TM-4E6CD3010E6_submission/
 tests/
 docs/
 audit.jsonl

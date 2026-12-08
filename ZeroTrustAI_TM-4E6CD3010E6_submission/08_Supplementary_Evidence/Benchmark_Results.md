@@ -1,4 +1,4 @@
-# Zplus-Security — Final Consolidated Benchmark & Verification Results
+# Zplus-Security (`TM-4E6CD3010E6`) — Final Consolidated Benchmark & Verification Results
 
 > **Strict Separation Notice:** Replay benchmarks, live Ollama Gemma 4 smoke results, Docker judge metrics, and independent synthetic generalization tests are reported in **separate tables** below and are never conflated. Official sandbox source (`src/sentinel_sandbox/`) has **0 diffs** against upstream commit `94bac18`.
 
