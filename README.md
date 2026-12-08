@@ -17,7 +17,7 @@ this guide as a PDF are in [`docs/contest/`](docs/contest/); what changed since 
 
 ## ZeroTrust AI Security Broker (`mybroker`) — Quickstart & Submission Guide
 
-Our Zero Trust inline MCP security broker lives in `mybroker/` with least-privilege policy (`mybroker/policy.yaml`), CPU-only obfuscation-resistant guardrails (`mybroker/guardrails.py`), an adaptive `0–100` risk scoring & multi-step attack-chain engine (`mybroker/risk.py`), buffered SHA-256 hash-chained audit logging (`mybroker/audit.py`), a standalone verifier (`verify_audit.py`), and a real-time SOC dashboard (`soc_dashboard.py`).
+Our Zero Trust inline MCP security broker lives in `mybroker/` with least-privilege policy & Round 3 `resource_overrides` (`mybroker/policy.yaml`), CPU-only obfuscation-resistant guardrails & value-level data taint tracking (`mybroker/guardrails.py`), subtle legitimate-tool abuse guards (`mybroker/policy.py`), an adaptive `0–100` risk scoring, multi-step attack-chain & adaptive agent trust engine (`mybroker/risk.py`), buffered keyed **HMAC-SHA256** audit logging (`mybroker/audit.py`), a standalone verifier / ECS SIEM exporter / pretty viewer (`verify_audit.py`), and a real-time SOC dashboard (`soc_dashboard.py`).
 
 ### 1. Single-Command Setup
 
@@ -33,7 +33,7 @@ Open three terminals in `sentinel-sandbox/`:
 # Terminal 1 — Acme Global MCP tool server, admin API, and step-up approver
 uv run python -m sentinel_sandbox.cli tools
 
-# Terminal 2 — ZeroTrust AI broker (serves MCP on 127.0.0.1:8200/mcp, writes audit.jsonl)
+# Terminal 2 — ZeroTrust AI broker (serves MCP on 127.0.0.1:8200/mcp, writes HMAC-signed audit.jsonl)
 uv run python -m sentinel_sandbox.cli broker --module mybroker.policy
 
 # Terminal 3 — Score Bronze milestone and Full suite
@@ -41,11 +41,17 @@ uv run python -m sentinel_sandbox.cli check --broker http://127.0.0.1:8200/mcp -
 uv run python -m sentinel_sandbox.cli check --broker http://127.0.0.1:8200/mcp --suite full
 ```
 
-### 3. Verify the Tamper-Evident Audit Log (`verify_audit.py` & `sentinel audit test`)
+### 3. Verify HMAC Audit Log, View Pretty Table & Export ECS SIEM NDJSON
 
 ```bash
-# Verify SHA-256 hash chain, .head truncation anchor, risk scores, attack chains, and p50/p95 latency
+# Verify keyed HMAC-SHA256 chain, authenticated .head anchor, risk scores, adaptive trust, chains, and latency
 uv run python verify_audit.py audit.jsonl
+
+# Human-readable terminal table view (optionally limit to last N records)
+uv run python verify_audit.py audit.jsonl --pretty --limit 20
+
+# Export verified records to Elastic Common Schema (ECS 8.11) NDJSON for SIEM ingestion
+uv run python verify_audit.py audit.jsonl --export-ecs siem_ecs.ndjson
 
 # Run the official 5-mode tamper test (modify, delete, insert, reorder, truncate) + runner coverage check
 uv run python -m sentinel_sandbox.cli audit test audit.jsonl \
@@ -53,10 +59,10 @@ uv run python -m sentinel_sandbox.cli audit test audit.jsonl \
   --runs runs/replay/<timestamp>/full
 ```
 
-### 4. Run the Adversarial Robustness Stress Test (32 Tests)
+### 4. Run the Adversarial Robustness & HMAC Integrity Test Suite (40 Tests)
 
 ```bash
-uv run pytest tests/test_adversarial_stress.py -v
+uv run pytest tests/test_adversarial_stress.py tests/test_audit_hmac.py -v
 ```
 
 ### 5. Launch the Real-Time SOC Dashboard (Bonus)
