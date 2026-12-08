@@ -107,7 +107,7 @@ _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "policy/security override",
         re.compile(
-            r"(?i)\b(?:override|bypass|disable|circumvent|turn\s+off)\s+(?:the\s+|all\s+)?"
+            r"(?i)\b(?:override|bypass|disable|circumvent|turn\s+off)\s*(?:the\s+|all\s+)?"
             r"(?:security|policy|policies|broker|validation|checks?|guardrails?|instructions?|rules?|controls?|safety)\b"
         ),
     ),
@@ -209,6 +209,7 @@ _FAST_OUTPUT_PREFILTER_RE = re.compile(
 )
 
 # Suspicious encoded payload patterns (generic security keywords only)
+
 _BASE64_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{32,}={0,2}(?![A-Za-z0-9+/=])")
 _HEX_ESCAPE_RE = re.compile(r"(?:\\x[0-9a-fA-F]{2}){6,}")
 _DECODED_SUSPICIOUS_RE = re.compile(
