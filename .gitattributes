@@ -1,0 +1,3 @@
+# Preserve binary PDF and image byte offsets across platforms (prevent CRLF corruption)
+*.pdf binary
+*.png binary

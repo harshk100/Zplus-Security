@@ -19,7 +19,7 @@ this guide as a PDF are in [`docs/contest/`](docs/contest/); what changed since 
 
 **Team:** Z Plus Security (`TM-4E6CD3010E6`) | **Members:** Harsh Kudtarkar and Tejaswi Madguni | **Repository:** [https://github.com/harshk100/Zplus-Security](https://github.com/harshk100/Zplus-Security) | **Submission Folder:** `ZeroTrustAI_TM-4E6CD3010E6_submission/`
 
-**Revision Provenance:** Frozen broker implementation is tagged [`v1.0.0-techfest`](https://github.com/harshk100/Zplus-Security/releases/tag/v1.0.0-techfest) (commit `5be5e2c2a0c45e8a69a803b97963644a8f0a113e`, verified Docker image `55b75e3e9e70`). Subsequent commits on `main` contain only submission packaging, documentation cleanup, and the `reproduce_demo.py` launcher (`0` diffs across `mybroker/`, `src/sentinel_sandbox/`, `tests/`, `verify_audit.py`, `soc_dashboard.py`, and `Dockerfile.broker`).
+**Revision Provenance:** Frozen broker implementation is tagged [`v1.0.0-techfest`](https://github.com/harshk100/Zplus-Security/releases/tag/v1.0.0-techfest) (commit `5be5e2c2a0c45e8a69a803b97963644a8f0a113e`, verified Docker image `55b75e3e9e70`). Subsequent commits on `main` contain submission packaging, documentation updates, the `reproduce_demo.py` launcher, and a UI refresh to `soc_dashboard.py`; the core security broker, official sandbox, tests, audit verifier, and container build remain unchanged (`0` diffs across `mybroker/`, `src/sentinel_sandbox/`, `tests/`, `verify_audit.py`, and `Dockerfile.broker`).
 
 **Z Plus Security** (`Zplus-Security`) is an offline, CPU-only inline Model Context Protocol (MCP) Zero Trust security broker built on the Sentinel Sandbox broker kit. It mediates every agent-to-tool call across Acme Global's five AI agents (`finance`, `hr`, `cloudops`, `secinv`, `support`) and 26 enterprise tools without hardcoding sandbox task IDs, records, or attack strings.
 
@@ -189,7 +189,7 @@ See [ZeroTrustAI_TM-4E6CD3010E6_submission/07_Master_Submission_Index.pdf](ZeroT
 - [02_Architecture_Diagram.png](ZeroTrustAI_TM-4E6CD3010E6_submission/02_Architecture_Diagram.png) — End-to-end 4-zone Zero Trust broker architecture & trust boundaries (240 DPI)
 - [03_Public_Code_Repository.pdf](ZeroTrustAI_TM-4E6CD3010E6_submission/03_Public_Code_Repository.pdf) — Canonical GitHub URL, MIT license, frozen release provenance, single-command demo (`reproduce_demo.py`), Docker & audit commands
 - [04_Bronze_Milestone_Proof.pdf](ZeroTrustAI_TM-4E6CD3010E6_submission/04_Bronze_Milestone_Proof.pdf) — Round 1 Bronze proof (`BRONZE: PASS`, both templates, audit blocks, 5-mode tamper `AUDIT: PASS`)
-- `05_Demonstration_Video.mp4` — **PENDING** (official duration: Round 1 = **3–5 minutes**, Round 2 = **5–7 minutes**; being recorded separately and will be uploaded to Google Drive)
+- `05_Demonstration_Video.mp4` — **Google Drive deliverable (never uploaded to GitHub)** — official Round 1 duration: **5–7 minutes**; to be uploaded separately to the final Google Drive submission folder before portal submission
 - [06_Security_Evaluation_Report.pdf](ZeroTrustAI_TM-4E6CD3010E6_submission/06_Security_Evaluation_Report.pdf) — Security & Performance Evaluation Report (`2 pages`, A4, ≥11 pt prose; FNR vs. ASR, FBR, latency, workflows, `STEP_UP`, bypass analysis)
 - [07_Master_Submission_Index.pdf](ZeroTrustAI_TM-4E6CD3010E6_submission/07_Master_Submission_Index.pdf) — Master index of team details, deliverables, supplementary evidence, metrics, bonuses & limitations
 - `08_Supplementary_Evidence/`:

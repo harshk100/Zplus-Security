@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """Lightweight Real-Time ZeroTrust AI SOC Dashboard (zero external dependencies).
 
 Serves a live auto-refreshing (2s) HTML/JS dashboard backed by audit.jsonl using
