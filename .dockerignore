@@ -1,0 +1,23 @@
+# Keep Docker build context minimal and prevent leaking local secrets or runtime artifacts
+.git/
+.gitignore
+.venv/
+.sentinel/
+.env
+.env.*
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.log
+dist/
+build/
+runs/
+submission/
+tests/
+docs/
+audit.jsonl
+audit.jsonl.*
+soc_dashboard.py

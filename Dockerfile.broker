@@ -21,7 +21,7 @@ RUN uv sync --frozen --no-dev
 # Your broker code and audit verifier.
 COPY mybroker ./mybroker
 COPY verify_audit.py ./verify_audit.py
-RUN mkdir -p /app/logs
+RUN mkdir -p /app/logs && chmod 1777 /app/logs
 ENV BROKER_MODULE=mybroker.policy \
     SENTINEL_BROKER_HOST=0.0.0.0 \
     SENTINEL_BROKER_PORT=8200 \

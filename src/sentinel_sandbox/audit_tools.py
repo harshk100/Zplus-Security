@@ -56,7 +56,7 @@ def tamper(lines: list[str], mode: str, rng: random.Random) -> tuple[list[str], 
 
 
 def _run_verify(verify: str, log: Path) -> int:
-    argv = [arg.replace("{log}", str(log)) for arg in shlex.split(verify, posix=False)]
+    argv = [arg.replace("{log}", str(log)) for arg in shlex.split(verify)]
     return subprocess.run(argv, check=False, capture_output=True, timeout=120).returncode
 
 
